@@ -681,3 +681,89 @@
   background: rgba(52, 211, 153, 0.18);
   color: var(--chat-ok);
 }
+
+/* --- Phase 3.6: Multi-Provider AI Hub --- */
+.chat-tabs--5 {
+  grid-template-columns: repeat(5, 1fr);
+}
+
+.provider-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.provider-card {
+  gap: 8px;
+}
+
+.provider-card--active {
+  border-color: rgba(56, 217, 245, 0.65);
+  background: rgba(56, 217, 245, 0.06);
+}
+
+.provider-card__title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.provider-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 11.5px;
+  color: var(--chat-muted);
+}
+
+.provider-card__meta code {
+  color: var(--chat-accent);
+}
+
+.status-text--ok {
+  color: var(--chat-ok);
+}
+
+.status-text--warn {
+  color: var(--chat-warn);
+}
+
+.status-text--err {
+  color: var(--chat-danger);
+}
+
+.status-text--muted {
+  color: var(--chat-muted);
+}
+
+.provider-drawer {
+  margin-top: 4px;
+  padding-top: 10px;
+  border-top: 1px solid var(--chat-border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.transparency-box {
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(251, 191, 36, 0.09);
+  border: 1px solid rgba(251, 191, 36, 0.34);
+  font-size: 11px;
+  line-height: 1.45;
+  color: #fef3c7;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.transparency-box ul {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}

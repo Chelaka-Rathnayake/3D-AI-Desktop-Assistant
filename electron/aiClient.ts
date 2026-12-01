@@ -9,7 +9,11 @@ export interface StreamCallbacks {
   onMeta?: (payload: { conversation_id: string; memories_used: number }) => void;
   onToken?: (text: string) => void;
   onDone?: (payload: Record<string, unknown>) => void;
-  onError?: (detail: string) => void;
+  onError?: (payload: {
+    detail: string;
+    error_code?: string;
+    can_fallback_to_local?: boolean;
+  }) => void;
 }
 
 const DEFAULT_BACKEND_URL = 'http://127.0.0.1:8765';
@@ -26,14 +30,20 @@ export class LocalAiBackendClient {
     apiPath: string,
     body?: unknown,
     timeoutMs: number = 15000,
+    extraHeaders?: Record<string, string>,
   ): Promise<BackendApiResult<T>> {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const headers: Record<string, string> = { ...(extraHeaders ?? {}) };
+      if (body !== undefined) {
+        headers['Content-Type'] = 'application/json';
+      }
+
       const response = await fetch(`${this.baseUrl}${apiPath}`, {
         method,
-        headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+        headers: Object.keys(headers).length > 0 ? headers : undefined,
         body: body !== undefined ? JSON.stringify(body) : undefined,
         signal: controller.signal,
       });
@@ -74,23 +84,29 @@ export class LocalAiBackendClient {
     payload: { conversation_id?: string | null; message: string },
     callbacks: StreamCallbacks,
     signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
   ): Promise<void> {
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}/api/chat/stream`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(extraHeaders ?? {}),
+        },
         body: JSON.stringify(payload),
         signal,
       });
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
-        callbacks.onError?.('Generation cancelled.');
+        callbacks.onError?.({ detail: 'Generation cancelled.' });
         return;
       }
-      callbacks.onError?.(
-        'Cannot reach Aira AI backend at 127.0.0.1:8765. Start it with `npm run backend`.',
-      );
+      callbacks.onError?.({
+        detail:
+          'Cannot reach Aira AI backend at 127.0.0.1:8765. Click Start Backend in Models & Setup.',
+        error_code: 'network_unavailable',
+      });
       return;
     }
 
@@ -102,7 +118,7 @@ export class LocalAiBackendClient {
       } catch {
         // Ignore parse failure
       }
-      callbacks.onError?.(detail);
+      callbacks.onError?.({ detail });
       return;
     }
 
@@ -145,7 +161,11 @@ export class LocalAiBackendClient {
               } else if (currentEvent === 'done') {
                 callbacks.onDone?.(data);
               } else if (currentEvent === 'error') {
-                callbacks.onError?.(String(data.detail ?? 'Streaming error'));
+                callbacks.onError?.({
+                  detail: String(data.detail ?? 'Streaming error'),
+                  error_code: data.error_code ? String(data.error_code) : undefined,
+                  can_fallback_to_local: Boolean(data.can_fallback_to_local),
+                });
               }
             } catch {
               // Ignore malformed SSE line
@@ -155,12 +175,13 @@ export class LocalAiBackendClient {
       }
     } catch (error) {
       if (error instanceof Error && error.name === 'AbortError') {
-        callbacks.onError?.('Generation cancelled.');
+        callbacks.onError?.({ detail: 'Generation cancelled.' });
         return;
       }
-      callbacks.onError?.(
-        error instanceof Error ? error.message : 'Lost connection while streaming AI reply.',
-      );
+      callbacks.onError?.({
+        detail:
+          error instanceof Error ? error.message : 'Lost connection while streaming AI reply.',
+      });
     } finally {
       reader.releaseLock();
     }

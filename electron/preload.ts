@@ -6,6 +6,10 @@ import type {
   ImportedCharacter,
 } from './characterStore';
 
+import type {
+  CredentialProviderId,
+  CredentialStatusMap,
+} from './credentialStore';
 import type { HardwareProfile, ModelRecommendation } from './hardware';
 import type {
   ManagedModelInfo,
@@ -127,6 +131,27 @@ export interface CompanionBridge {
   runtimeTestConversation: () => Promise<RuntimeTestResult>;
   onRuntimeStatus: (callback: (status: RuntimeStatusSnapshot) => void) => () => void;
   onModelDownloadProgress: (callback: (progress: ModelDownloadProgress) => void) => () => void;
+
+  // Phase 3.6: Multi-Provider AI Hub & Secure BYOK Credentials API (keys never returned to renderer)
+  credentialsGetStatus: () => Promise<CredentialStatusMap>;
+  credentialsSetKey: (payload: {
+    provider: CredentialProviderId;
+    apiKey: string;
+  }) => Promise<{ ok: boolean; status?: CredentialStatusMap; error?: string }>;
+  credentialsDeleteKey: (
+    provider: CredentialProviderId,
+  ) => Promise<{ ok: boolean; status?: CredentialStatusMap; error?: string }>;
+  aiTestProvider: (payload: {
+    provider: string;
+    model?: string;
+    base_url?: string;
+    apiKeyOverride?: string;
+  }) => Promise<BackendApiResult<unknown>>;
+  aiFetchProviderModels: (payload: {
+    provider: string;
+    model?: string;
+    base_url?: string;
+  }) => Promise<BackendApiResult<unknown>>;
 }
 
 const companionAPI: CompanionBridge = {
@@ -256,6 +281,12 @@ const companionAPI: CompanionBridge = {
       ipcRenderer.removeListener('runtime:download-progress', listener);
     };
   },
+
+  credentialsGetStatus: () => ipcRenderer.invoke('credentials:get-status'),
+  credentialsSetKey: (payload) => ipcRenderer.invoke('credentials:set-key', payload),
+  credentialsDeleteKey: (provider) => ipcRenderer.invoke('credentials:delete-key', provider),
+  aiTestProvider: (payload) => ipcRenderer.invoke('ai:test-provider', payload),
+  aiFetchProviderModels: (payload) => ipcRenderer.invoke('ai:fetch-provider-models', payload),
 };
 
 contextBridge.exposeInMainWorld('companionAPI', companionAPI);

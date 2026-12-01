@@ -1,9 +1,17 @@
 # Development Status
 
 ## Current Phase
-- **Phase 3B — Self-Contained AI Engine & Windows Installer** (Implemented & Locally Benchmarked on branch `ai-brain-and-personality`; Clean-PC Installer Verification Pending)
+- **Phase 3.6 — Multi-Provider AI Hub (Bring Your Own Key)** (Completed & Verified with Mocked Official APIs on branch `ai-brain-and-personality`; Clean-PC Installer Verification & Live Paid API Credentials Verification Pending)
 
-## Verified Checks
+## Verified Checks (Phase 3.6)
+- `npm run typecheck`: Passed (`0` errors across renderer & Electron TypeScript configs)
+- `npm test`: Passed (**7 Vitest suites, 29/29 unit tests passing** — including `tests/credentialStore.test.ts` verifying encrypted storage, zero plaintext on disk, fail-closed rejection when `safeStorage` is unavailable, key replacement, and deletion)
+- `.\backend\.venv\Scripts\pytest.exe -c backend/pytest.ini -v`: Passed (**9/9 Python tests passing** in `2.93s` — covering OpenAI, Google Gemini, Anthropic Claude, and Custom OpenAI-compatible adapters with mocked official HTTP/SSE responses, invalid keys, credit/quota/rate-limit/model errors, live model filtering, hot provider switching preserving SQLite memory & Aira's personality system prompt, `can_fallback_to_local` signaling, and zero API key bytes inside SQLite)
+- `npm run build`: Passed cleanly with code-split chunks (`ChatApp` 11.20 kB gzipped; zero warnings)
+- Electron runtime smoke test (`.\node_modules\.bin\electron.cmd . --smoke-test`): Passed (`[SMOKE_TEST_OK] Aira overlay window loaded cleanly.`, exit code `0`)
+- **Honest Note on Live External API Testing**: All external provider adapters (OpenAI, Google Gemini, Anthropic Claude, Custom OpenAI-compatible) were verified against mocked official HTTP/SSE responses (`httpx.MockTransport`). Live end-to-end calls against paid OpenAI/Gemini/Anthropic servers require user-supplied credentials and have not been run with live keys here.
+
+### Previous Self-Contained Engine Benchmarks (Preserved)
 - `npm run typecheck`: Passed (`0` errors across renderer & Electron TypeScript configs)
 - `npm test`: Passed (**6 Vitest suites, 27/27 tests passing** — bounds clamping, side-by-side settings layout, state machine, personality lines, VRM store/validation, VRM animation/expressions, hardware recommendation, GGUF header & SHA-256 verification)
 - `.\backend\.venv\Scripts\pytest.exe -c backend/pytest.ini -v`: Passed (**5/5 Python tests passing** in `1.70s`)
@@ -45,6 +53,14 @@ Per Requirement 9, the following checks must be executed on a **clean Windows 10
 - [x] PyInstaller standalone backend packaging (`backend/aira-backend.spec`, `scripts/build-backend.mjs`)
 - [x] Reproducible `llama.cpp` Windows CPU runtime fetcher (`scripts/fetch-llama-runtime.mjs`)
 - [x] Windows NSIS installer configuration (`electron-builder.yml`) + Windows startup toggle (`app.setLoginItemSettings`)
+
+### Phase 3.6 — Multi-Provider AI Hub (BYOK)
+- [x] Individual official provider adapters: `openai_provider.py`, `gemini_provider.py`, `anthropic_provider.py`, `openai_compatible_provider.py`, plus default `local_embedded_provider.py`
+- [x] Main-process encrypted BYOK credential store (`electron/credentialStore.ts`) using Electron `safeStorage` (Windows DPAPI) with fail-closed plaintext refusal
+- [x] Loopback-only per-request credential header (`X-Aira-Provider-Key`) — zero keys in React renderer, zero keys in logs, zero keys in SQLite
+- [x] Official `/models` live discovery + `/api/providers/test` validation endpoints + structured error codes (`invalid_api_key`, `insufficient_credits`, `rate_limit`, `unsupported_model`, `network_unavailable`, `service_unavailable`)
+- [x] **AI Provider Hub UI** (`src/chat/ProviderHubTab.tsx`) with 5 provider cards, hot provider switching without restart, explicit cost & privacy transparency disclosures, and 1-click fallback to Free Local AI (never silently switching to external services)
+- [x] Automated tests covering all adapters, streaming, errors, provider switching with preserved memory/personality, credential encryption/deletion, and zero SQLite leakage
 
 ---
 

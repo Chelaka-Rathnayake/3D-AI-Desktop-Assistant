@@ -98,6 +98,24 @@ npm run dist:win
 
 ---
 
+## Multi-Provider AI Hub (Bring Your Own Key — Optional)
+
+Aira uses its **free built-in Local AI (`llama.cpp`)** by default. Inside **Chat (`💬`) → Providers**, users can optionally connect their own API keys for official providers and hot-switch without restarting Aira:
+
+1. **Local AI (Default)** — Free, private, offline via bundled `llama-server.exe`.
+2. **OpenAI API** — Official `api.openai.com/v1` (`Authorization: Bearer`, live `/models` discovery + streaming SSE).
+3. **Google Gemini Developer API** — Official `generativelanguage.googleapis.com/v1beta` (`x-goog-api-key` HTTP header, never in URLs; live `/models` discovery + SSE streaming).
+4. **Anthropic Claude API** — Official `api.anthropic.com/v1/messages` (`x-api-key` + `anthropic-version: 2023-06-01`, live `/models` discovery + SSE streaming).
+5. **Custom Provider** — Any OpenAI-compatible HTTP endpoint (LM Studio, vLLM, Groq, OpenRouter, etc.).
+
+### BYOK Security, Cost & Identity Guarantees
+- **OS-Encrypted Credential Storage**: API keys are encrypted via **Electron `safeStorage` (Windows DPAPI)** inside Electron's main process (`aira-credentials.enc.json`). Keys are **never** returned to the React renderer, **never** logged, **never** saved in SQLite, and **never** transmitted to any Aira-owned server. If OS encryption is unavailable, Aira refuses to store keys in plaintext.
+- **Explicit Cost & Privacy Disclosure**: Before storing an external key, Aira clearly discloses that external providers may bill per token (separately from consumer subscriptions like ChatGPT Plus, Gemini Advanced, or Claude Pro) and process conversations under their own privacy policies.
+- **Consistent Identity Across Providers**: Personality traits, simulated emotional state, conversation history, and user-approved SQLite memories remain completely provider-independent.
+- **Graceful Fallback (No Silent External Switching)**: If an external provider fails (invalid key, insufficient credits, rate limit, unsupported model, or offline network), Aira surfaces a clear error and offers a 1-click **Switch Back to Free Local AI** button—never silently sending private local chats to an external API.
+
+---
+
 ## Privacy, Memory & Security
 
 - **Local-only networking by default**: `aira-backend.exe` binds to `127.0.0.1:8765`; `llama-server.exe` binds to `127.0.0.1:8766`.
