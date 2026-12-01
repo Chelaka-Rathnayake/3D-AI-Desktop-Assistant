@@ -1,3 +1,21 @@
+import type {
+  AiAppSettings,
+  BackendApiResult,
+  BackendHealth,
+  ChatStreamEvent,
+  CompanionAiEvent,
+  ConversationDetail,
+  ConversationSummary,
+  DesktopReactResponse,
+  EmotionalState,
+  MemoryRecord,
+  ModelDownloadProgress,
+  RuntimeConfig,
+  RuntimeOverview,
+  RuntimeStatusSnapshot,
+  RuntimeTestResult,
+} from './ai';
+
 export type CompanionState =
   | 'IDLE'
   | 'WALKING'
@@ -91,6 +109,7 @@ export type TrayAction =
   | 'toggle-always-on-top'
   | 'reset-position'
   | 'open-character-settings'
+  | 'open-chat'
   | 'shown';
 
 export interface SpeechMessage {
@@ -148,6 +167,53 @@ export interface CompanionBridge {
   readVrmModelBytes: (characterId: string) => Promise<Uint8Array>;
   removeImportedCharacter: (characterId: string) => Promise<CharacterSettings>;
   reportSmokeTestStatus: (result: { ok: boolean; detail: string }) => void;
+
+  // Phase 3: Local AI Brain, Personality, Conversation & Memory API
+  openChatWindow: () => void;
+  onCompanionAiEvent: (callback: (event: CompanionAiEvent) => void) => () => void;
+  aiHealth: () => Promise<BackendApiResult<BackendHealth>>;
+  aiGetSettings: () => Promise<BackendApiResult<AiAppSettings>>;
+  aiUpdateSettings: (patch: Partial<AiAppSettings>) => Promise<BackendApiResult<AiAppSettings>>;
+  aiGetEmotion: () => Promise<BackendApiResult<EmotionalState>>;
+  aiListConversations: () => Promise<BackendApiResult<ConversationSummary[]>>;
+  aiCreateConversation: (title?: string) => Promise<BackendApiResult<ConversationSummary>>;
+  aiGetConversation: (conversationId: string) => Promise<BackendApiResult<ConversationDetail>>;
+  aiClearConversation: (conversationId: string) => Promise<BackendApiResult<{ cleared: boolean }>>;
+  aiDeleteConversation: (conversationId: string) => Promise<BackendApiResult<{ deleted: boolean }>>;
+  aiListMemories: () => Promise<BackendApiResult<MemoryRecord[]>>;
+  aiAddMemory: (payload: {
+    category: string;
+    content: string;
+    source_conversation_id?: string | null;
+  }) => Promise<BackendApiResult<MemoryRecord>>;
+  aiDeleteMemory: (memoryId: number) => Promise<BackendApiResult<{ deleted: boolean }>>;
+  aiClearMemories: () => Promise<BackendApiResult<{ deleted_count: number }>>;
+  aiSetMemoryEnabled: (enabled: boolean) => Promise<BackendApiResult<AiAppSettings>>;
+  aiStartChatStream: (payload: {
+    streamId: string;
+    conversation_id?: string | null;
+    message: string;
+  }) => void;
+  aiCancelChatStream: () => void;
+  onAiStreamEvent: (callback: (event: ChatStreamEvent) => void) => () => void;
+  aiDesktopReact: (payload: {
+    trigger: 'click' | 'rapid_poke' | 'greeting' | 'return_from_hide';
+    click_count?: number;
+  }) => Promise<BackendApiResult<DesktopReactResponse>>;
+
+  // Self-contained AI Runtime & Model Manager API
+  runtimeGetOverview: () => Promise<RuntimeOverview>;
+  runtimeStartEngine: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeStopEngine: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeRestartBackend: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeSelectModel: (modelId: string) => Promise<{ ok: boolean; status: RuntimeStatusSnapshot; error?: string }>;
+  runtimeDownloadModel: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
+  runtimeCancelDownload: () => void;
+  runtimeDeleteModel: (modelId: string) => Promise<{ deleted: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeUpdateConfig: (patch: Partial<RuntimeConfig>) => Promise<RuntimeConfig>;
+  runtimeTestConversation: () => Promise<RuntimeTestResult>;
+  onRuntimeStatus: (callback: (status: RuntimeStatusSnapshot) => void) => () => void;
+  onModelDownloadProgress: (callback: (progress: ModelDownloadProgress) => void) => () => void;
 }
 
 declare global {

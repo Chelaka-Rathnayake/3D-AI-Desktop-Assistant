@@ -12,6 +12,7 @@ import {
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { LocalAiBackendClient } from './aiClient';
 import {
   clampPositionToWorkArea,
   computeSettingsCollapsedBounds,
@@ -28,7 +29,20 @@ import {
   removeImportedCharacter,
   updateCharacterSettings,
 } from './characterStore';
+import { createOrFocusChatWindow } from './chatWindow';
 import { AppConfig, loadAppConfig } from './config';
+import { detectHardware, recommendModelForHardware } from './hardware';
+import { MODEL_CATALOG } from './modelCatalog';
+import {
+  deleteInstalledModel,
+  downloadCatalogModel,
+  getModelsDirectory,
+  listModelsWithStatus,
+  loadRuntimeConfig,
+  type RuntimeConfigPatch,
+  saveRuntimeConfig,
+} from './modelManager';
+import { EmbeddedRuntimeManager, type RuntimeStatusSnapshot } from './runtimeManager';
 import { createTrayIconPngBuffer } from './trayIcon';
 
 const isSmokeTest =
@@ -42,8 +56,13 @@ const smokeTestVrmPath = smokeTestVrmArg
 const SETTINGS_PANEL_EXTRA_WIDTH = 304;
 
 let mainWindow: BrowserWindow | null = null;
+let chatWindow: BrowserWindow | null = null;
 let tray: Tray | null = null;
 let config: AppConfig = loadAppConfig();
+let aiClient: LocalAiBackendClient = new LocalAiBackendClient(config.backend.url);
+let runtimeManager: EmbeddedRuntimeManager | null = null;
+let activeStreamAbort: AbortController | null = null;
+let activeDownloadAbort: AbortController | null = null;
 let smokeTempDataDir: string | null = null;
 let settingsPanelOpen = false;
 let settingsPanelSide: SettingsPanelSide = 'left';
@@ -161,6 +180,10 @@ function createCompanionWindow(): BrowserWindow {
 
   win.on('closed', () => {
     mainWindow = null;
+    if (chatWindow && !chatWindow.isDestroyed()) {
+      chatWindow.close();
+      chatWindow = null;
+    }
   });
 
   if (isSmokeTest && !smokeTestVrmPath) {
@@ -219,6 +242,10 @@ function updateTrayMenu(): void {
       },
     },
     {
+      label: 'Open Chat & Brain',
+      click: () => openChatWindow(),
+    },
+    {
       label: 'Character Settings',
       click: () => {
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -271,6 +298,47 @@ function createSystemTray(): void {
   });
 
   updateTrayMenu();
+}
+
+function broadcastRuntimeStatus(status: RuntimeStatusSnapshot): void {
+  if (chatWindow && !chatWindow.isDestroyed()) {
+    chatWindow.webContents.send('runtime:status', status);
+  }
+}
+
+function getRuntimeUserDataDir(): string {
+  return path.join(app.getPath('userData'), 'aira-runtime');
+}
+
+function applyLaunchAtStartupSetting(enabled: boolean): void {
+  try {
+    if (process.platform === 'win32' && app.isPackaged) {
+      app.setLoginItemSettings({ openAtLogin: Boolean(enabled) });
+    }
+  } catch (error) {
+    console.warn('Could not update Windows startup setting:', error);
+  }
+}
+
+function openChatWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+    showWindow();
+  }
+  chatWindow = createOrFocusChatWindow(chatWindow, mainWindow, config, () => {
+    chatWindow = null;
+  });
+}
+
+function sendCompanionAiEvent(event: {
+  type: 'thinking' | 'talking' | 'reply' | 'idle';
+  bubbleText?: string;
+  emotion?: string;
+  companionState?: string;
+  companionExpression?: string;
+}): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('companion:ai-event', event);
+  }
 }
 
 function showWindow(): void {
@@ -501,10 +569,334 @@ function registerIpcHandlers(): void {
       app.exit(1);
     }
   });
+
+  // --- Phase 3: Local AI Brain, Personality & Memory IPC ---
+  ipcMain.on('companion:open-chat', () => {
+    openChatWindow();
+  });
+
+  ipcMain.handle('ai:health', () => aiClient.requestJson('GET', '/api/health', undefined, 5000));
+  ipcMain.handle('ai:get-settings', () => aiClient.requestJson('GET', '/api/settings'));
+  ipcMain.handle('ai:update-settings', (_event, patch: unknown) =>
+    aiClient.requestJson('PATCH', '/api/settings', patch),
+  );
+  ipcMain.handle('ai:get-emotion', () => aiClient.requestJson('GET', '/api/emotion'));
+
+  ipcMain.handle('ai:list-conversations', () => aiClient.requestJson('GET', '/api/conversations'));
+  ipcMain.handle('ai:create-conversation', (_event, title?: string) =>
+    aiClient.requestJson('POST', '/api/conversations', {
+      title: typeof title === 'string' && title.trim() ? title.trim() : 'New Conversation',
+    }),
+  );
+  ipcMain.handle('ai:get-conversation', (_event, conversationId: string) =>
+    aiClient.requestJson('GET', `/api/conversations/${encodeURIComponent(String(conversationId))}`),
+  );
+  ipcMain.handle('ai:clear-conversation', (_event, conversationId: string) =>
+    aiClient.requestJson(
+      'POST',
+      `/api/conversations/${encodeURIComponent(String(conversationId))}/clear`,
+    ),
+  );
+  ipcMain.handle('ai:delete-conversation', (_event, conversationId: string) =>
+    aiClient.requestJson(
+      'DELETE',
+      `/api/conversations/${encodeURIComponent(String(conversationId))}`,
+    ),
+  );
+
+  ipcMain.handle('ai:list-memories', () => aiClient.requestJson('GET', '/api/memories'));
+  ipcMain.handle(
+    'ai:add-memory',
+    (
+      _event,
+      payload: { category: string; content: string; source_conversation_id?: string | null },
+    ) => aiClient.requestJson('POST', '/api/memories', payload),
+  );
+  ipcMain.handle('ai:delete-memory', (_event, memoryId: number) =>
+    aiClient.requestJson('DELETE', `/api/memories/${encodeURIComponent(String(memoryId))}`),
+  );
+  ipcMain.handle('ai:clear-memories', () => aiClient.requestJson('DELETE', '/api/memories'));
+  ipcMain.handle('ai:set-memory-enabled', (_event, enabled: boolean) =>
+    aiClient.requestJson('PATCH', '/api/memories/settings', { memory_enabled: Boolean(enabled) }),
+  );
+
+  ipcMain.handle(
+    'ai:desktop-react',
+    (
+      _event,
+      payload: {
+        trigger: 'click' | 'rapid_poke' | 'greeting' | 'return_from_hide';
+        click_count?: number;
+      },
+    ) => aiClient.requestJson('POST', '/api/react', payload, 6500),
+  );
+
+  ipcMain.on('ai:cancel-stream', () => {
+    if (activeStreamAbort) {
+      activeStreamAbort.abort();
+      activeStreamAbort = null;
+    }
+    sendCompanionAiEvent({ type: 'idle' });
+  });
+
+  ipcMain.on(
+    'ai:start-stream',
+    (
+      event,
+      payload: { streamId: string; conversation_id?: string | null; message: string },
+    ) => {
+      if (activeStreamAbort) {
+        activeStreamAbort.abort();
+      }
+      const abortController = new AbortController();
+      activeStreamAbort = abortController;
+
+      const sender = event.sender;
+      let startedTalking = false;
+
+      // Immediately put desktop Aira into THINKING state
+      sendCompanionAiEvent({ type: 'thinking' });
+
+      const sendStreamEvent = (
+        type: 'meta' | 'token' | 'done' | 'error',
+        data: Record<string, unknown>,
+      ) => {
+        if (!sender.isDestroyed()) {
+          sender.send('ai:stream-event', {
+            streamId: payload.streamId,
+            type,
+            payload: data,
+          });
+        }
+      };
+
+      void aiClient
+        .streamChat(
+          {
+            conversation_id: payload.conversation_id ?? null,
+            message: String(payload.message ?? ''),
+          },
+          {
+            onMeta: (meta) => {
+              sendStreamEvent('meta', meta);
+            },
+            onToken: (text) => {
+              if (!startedTalking && text.trim()) {
+                startedTalking = true;
+                sendCompanionAiEvent({ type: 'talking' });
+              }
+              sendStreamEvent('token', { text });
+            },
+            onDone: (doneData) => {
+              sendStreamEvent('done', doneData);
+              sendCompanionAiEvent({
+                type: 'reply',
+                bubbleText: String(doneData.bubble_text ?? ''),
+                emotion: String(doneData.emotion ?? 'neutral'),
+                companionState: String(doneData.companion_state ?? 'IDLE'),
+                companionExpression: String(doneData.companion_expression ?? 'neutral'),
+              });
+            },
+            onError: (detail) => {
+              sendStreamEvent('error', { detail });
+              sendCompanionAiEvent({ type: 'idle' });
+            },
+          },
+          abortController.signal,
+        )
+        .finally(() => {
+          if (activeStreamAbort === abortController) {
+            activeStreamAbort = null;
+          }
+        });
+    },
+  );
+  // --- Self-Contained AI Runtime & Model Manager IPC ---
+  ipcMain.handle('runtime:get-overview', () => {
+    const userDir = getRuntimeUserDataDir();
+    const hardware = detectHardware(getModelsDirectory(userDir));
+    const recommendation = recommendModelForHardware(hardware, MODEL_CATALOG);
+    const runtimeConfig = loadRuntimeConfig(userDir);
+    const models = listModelsWithStatus(userDir);
+    const status = runtimeManager
+      ? runtimeManager.getStatus()
+      : {
+          backendStatus: 'stopped' as const,
+          backendDetail: 'Not initialized',
+          llamaStatus: 'stopped' as const,
+          llamaDetail: 'Not initialized',
+          llamaModelId: null,
+          llamaModelName: null,
+          llamaPort: 8766,
+          backendPort: 8765,
+          llamaBinaryAvailable: false,
+          backendBundled: false,
+        };
+
+    return { hardware, recommendation, config: runtimeConfig, status, models };
+  });
+
+  ipcMain.handle('runtime:start-engine', async () => {
+    if (!runtimeManager) {
+      return { ok: false, status: null };
+    }
+    const ok = await runtimeManager.startLlamaServer();
+    return { ok, status: runtimeManager.getStatus() };
+  });
+
+  ipcMain.handle('runtime:stop-engine', () => {
+    if (!runtimeManager) {
+      return { ok: false, status: null };
+    }
+    runtimeManager.stopLlamaServer();
+    return { ok: true, status: runtimeManager.getStatus() };
+  });
+
+  ipcMain.handle('runtime:restart-backend', async () => {
+    if (!runtimeManager) {
+      return { ok: false, status: null };
+    }
+    const ok = await runtimeManager.startBackend();
+    return { ok, status: runtimeManager.getStatus() };
+  });
+
+  ipcMain.handle('runtime:select-model', async (_event, modelId: string) => {
+    const userDir = getRuntimeUserDataDir();
+    const installed = listModelsWithStatus(userDir).find((m) => m.id === modelId && m.installed);
+    if (!installed) {
+      return {
+        ok: false,
+        status: runtimeManager?.getStatus(),
+        error: 'Model is not downloaded yet.',
+      };
+    }
+
+    saveRuntimeConfig(userDir, { activeModelId: modelId, setupCompleted: true });
+    if (!runtimeManager) {
+      return { ok: true, status: null };
+    }
+    const ok = await runtimeManager.startLlamaServer();
+    return { ok, status: runtimeManager.getStatus() };
+  });
+
+  ipcMain.handle('runtime:download-model', async (event, modelId: string) => {
+    if (activeDownloadAbort) {
+      return { ok: false, error: 'Another model download is already in progress.' };
+    }
+
+    const userDir = getRuntimeUserDataDir();
+    const abortController = new AbortController();
+    activeDownloadAbort = abortController;
+    const sender = event.sender;
+
+    try {
+      const result = await downloadCatalogModel(
+        userDir,
+        modelId,
+        (progress) => {
+          if (!sender.isDestroyed()) {
+            sender.send('runtime:download-progress', progress);
+          }
+        },
+        abortController.signal,
+      );
+
+      if (result.ok && runtimeManager) {
+        await runtimeManager.startLlamaServer();
+      }
+      return result;
+    } finally {
+      if (activeDownloadAbort === abortController) {
+        activeDownloadAbort = null;
+      }
+    }
+  });
+
+  ipcMain.on('runtime:cancel-download', () => {
+    if (activeDownloadAbort) {
+      activeDownloadAbort.abort();
+      activeDownloadAbort = null;
+    }
+  });
+
+  ipcMain.handle('runtime:delete-model', (_event, modelId: string) => {
+    const userDir = getRuntimeUserDataDir();
+    const currentStatus = runtimeManager?.getStatus();
+    if (currentStatus?.llamaModelId === modelId) {
+      runtimeManager?.stopLlamaServer();
+    }
+    const result = deleteInstalledModel(userDir, modelId);
+    return {
+      deleted: result.deleted,
+      status: runtimeManager?.getStatus(),
+    };
+  });
+
+  ipcMain.handle('runtime:update-config', (_event, patch: RuntimeConfigPatch) => {
+    const userDir = getRuntimeUserDataDir();
+    const updated = saveRuntimeConfig(userDir, patch ?? {});
+    if (patch && typeof patch.launchAtStartup === 'boolean') {
+      applyLaunchAtStartupSetting(patch.launchAtStartup);
+    }
+    return updated;
+  });
+
+  ipcMain.handle('runtime:test-conversation', async () => {
+    const startedAt = Date.now();
+    const res = await aiClient.requestJson<{ reply: string }>(
+      'POST',
+      '/api/chat',
+      {
+        message: 'Say a short friendly hello in one sentence to confirm your built-in AI engine is working!',
+      },
+      60000,
+    );
+
+    const latencyMs = Date.now() - startedAt;
+    if (!res.ok || !res.data) {
+      return {
+        ok: false,
+        latencyMs,
+        error: res.error ?? 'Test conversation failed.',
+      };
+    }
+
+    const reply = res.data.reply || '';
+    const approxTokens = Math.max(1, Math.round(reply.length / 4));
+    const estimatedTokensPerSec = Number((approxTokens / Math.max(0.1, latencyMs / 1000)).toFixed(1));
+
+    return {
+      ok: true,
+      reply,
+      latencyMs,
+      estimatedTokensPerSec,
+    };
+  });
 }
 
 app.whenReady().then(() => {
   config = loadAppConfig();
+  aiClient = new LocalAiBackendClient(config.backend.url);
+
+  const projectRoot = path.resolve(__dirname, '..');
+  const runtimeUserDataDir = getRuntimeUserDataDir();
+
+  runtimeManager = new EmbeddedRuntimeManager({
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath,
+    projectRoot,
+    userDataDir: runtimeUserDataDir,
+    onStatusChange: (status) => broadcastRuntimeStatus(status),
+  });
+
+  // Apply persisted Windows startup preference in packaged builds
+  const savedRuntimeCfg = loadRuntimeConfig(runtimeUserDataDir);
+  applyLaunchAtStartupSetting(savedRuntimeCfg.launchAtStartup);
+
+  // Auto-start managed local backend & embedded llama.cpp engine (skipped during fast UI smoke tests)
+  if (!isSmokeTest && !smokeTestVrmPath) {
+    void runtimeManager.startAll();
+  }
 
   // If running a VRM smoke test, isolate character storage in a temp folder and pre-import the VRM
   if (smokeTestVrmPath) {
@@ -551,7 +943,20 @@ app.whenReady().then(() => {
   });
 });
 
+app.on('before-quit', () => {
+  if (activeDownloadAbort) {
+    activeDownloadAbort.abort();
+    activeDownloadAbort = null;
+  }
+  if (activeStreamAbort) {
+    activeStreamAbort.abort();
+    activeStreamAbort = null;
+  }
+  runtimeManager?.shutdownAll();
+});
+
 app.on('will-quit', () => {
+  runtimeManager?.shutdownAll();
   globalShortcut.unregisterAll();
   if (tray) {
     tray.destroy();

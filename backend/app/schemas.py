@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+from typing import Literal
+from pydantic import BaseModel, Field
+
+EmotionName = Literal[
+    "happy",
+    "curious",
+    "neutral",
+    "playful",
+    "annoyed",
+    "sad",
+    "surprised",
+    "thinking",
+]
+
+MemoryCategory = Literal["preference", "fact", "project", "summary"]
+ProviderKind = Literal["local_embedded", "ollama", "openai_compatible"]
+
+
+class PersonalityConfig(BaseModel):
+    name: str = Field(default="Aira", min_length=1, max_length=40)
+    playfulness: int = Field(default=75, ge=0, le=100)
+    sarcasm: int = Field(default=45, ge=0, le=100)
+    warmth: int = Field(default=70, ge=0, le=100)
+    curiosity: int = Field(default=80, ge=0, le=100)
+    assertiveness: int = Field(default=65, ge=0, le=100)
+    custom_notes: str = Field(default="", max_length=500)
+
+
+class ProviderSettings(BaseModel):
+    provider: ProviderKind = "local_embedded"
+    embedded_llama_url: str = Field(default="http://127.0.0.1:8766/v1", min_length=1, max_length=300)
+    ollama_base_url: str = Field(default="http://127.0.0.1:11434", min_length=1, max_length=300)
+    ollama_model: str = Field(default="qwen2.5:1.5b", min_length=1, max_length=120)
+    external_base_url: str = Field(default="http://127.0.0.1:1234/v1", min_length=1, max_length=300)
+    external_model: str = Field(default="local-model", min_length=1, max_length=120)
+    temperature: float = Field(default=0.75, ge=0.0, le=1.5)
+
+
+class AppSettings(BaseModel):
+    provider: ProviderSettings = Field(default_factory=ProviderSettings)
+    personality: PersonalityConfig = Field(default_factory=PersonalityConfig)
+    memory_enabled: bool = True
+    external_api_key_configured: bool = False
+
+
+class AppSettingsPatch(BaseModel):
+    provider: ProviderSettings | None = None
+    personality: PersonalityConfig | None = None
+    memory_enabled: bool | None = None
+
+
+class EmotionalStateModel(BaseModel):
+    current_emotion: EmotionName = "neutral"
+    intensity: float = Field(default=0.35, ge=0.0, le=1.0)
+    mood_valence: float = Field(default=0.15, ge=-1.0, le=1.0)
+    mood_energy: float = Field(default=0.5, ge=0.0, le=1.0)
+    updated_at: str = ""
+
+
+class EmotionalStatePatch(BaseModel):
+    current_emotion: EmotionName | None = None
+    intensity: float | None = Field(default=None, ge=0.0, le=1.0)
+
+
+class ConversationCreateRequest(BaseModel):
+    title: str = Field(default="New Conversation", min_length=1, max_length=120)
+
+
+class ConversationSummary(BaseModel):
+    id: str
+    title: str
+    summary: str
+    message_count: int
+    created_at: str
+    updated_at: str
+
+
+class ChatMessageModel(BaseModel):
+    id: int
+    conversation_id: str
+    role: Literal["user", "assistant"]
+    content: str
+    emotion: EmotionName | None = None
+    created_at: str
+
+
+class ConversationDetail(BaseModel):
+    conversation: ConversationSummary
+    messages: list[ChatMessageModel]
+
+
+class MemoryCreateRequest(BaseModel):
+    category: MemoryCategory = "fact"
+    content: str = Field(min_length=1, max_length=500)
+    source_conversation_id: str | None = None
+
+
+class MemoryRecord(BaseModel):
+    id: int
+    category: MemoryCategory
+    content: str
+    source_conversation_id: str | None = None
+    created_at: str
+
+
+class MemorySettingsPatch(BaseModel):
+    memory_enabled: bool
+
+
+class MemorySuggestion(BaseModel):
+    category: MemoryCategory
+    content: str
+
+
+class ChatRequest(BaseModel):
+    conversation_id: str | None = None
+    message: str = Field(min_length=1, max_length=4000)
+
+
+class ChatResponse(BaseModel):
+    conversation_id: str
+    reply: str
+    bubble_text: str
+    emotion: EmotionName
+    companion_state: str
+    companion_expression: str
+    emotional_state: EmotionalStateModel
+    memory_suggestion: MemorySuggestion | None = None
+    memories_used: int = 0
+
+
+class DesktopReactRequest(BaseModel):
+    trigger: Literal["click", "rapid_poke", "greeting", "return_from_hide"] = "click"
+    click_count: int = Field(default=1, ge=1, le=50)
+
+
+class DesktopReactResponse(BaseModel):
+    text: str
+    emotion: EmotionName
+    companion_state: str
+    companion_expression: str
+    from_ai: bool
+
+
+class ProviderHealth(BaseModel):
+    ok: bool
+    provider: ProviderKind
+    model: str
+    detail: str
+    available_models: list[str] = Field(default_factory=list)
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok"] = "ok"
+    provider_health: ProviderHealth
+    emotional_state: EmotionalStateModel
+    memory_enabled: bool

@@ -22,6 +22,9 @@ export interface AppConfig {
     targetFps: number;
     reducedMotionDefault: boolean;
   };
+  backend: {
+    url: string;
+  };
 }
 
 export const DEFAULT_APP_CONFIG: AppConfig = {
@@ -44,6 +47,9 @@ export const DEFAULT_APP_CONFIG: AppConfig = {
   performance: {
     targetFps: 30,
     reducedMotionDefault: false,
+  },
+  backend: {
+    url: 'http://127.0.0.1:8765',
   },
 };
 
@@ -97,6 +103,12 @@ export function loadAppConfig(baseDir: string = path.resolve(__dirname, '..')): 
           typeof parsed.performance?.reducedMotionDefault === 'boolean'
             ? parsed.performance.reducedMotionDefault
             : DEFAULT_APP_CONFIG.performance.reducedMotionDefault,
+      },
+      backend: {
+        url:
+          typeof parsed.backend?.url === 'string' && parsed.backend.url.trim().startsWith('http')
+            ? parsed.backend.url.trim()
+            : DEFAULT_APP_CONFIG.backend.url,
       },
     };
   } catch {

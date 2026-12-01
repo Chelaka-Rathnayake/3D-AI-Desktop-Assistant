@@ -1,157 +1,106 @@
-# Aira — AI Humanoid Desktop Companion (Phase 2 — 3D VRM Humanoid)
+# Aira — Self-Contained AI Humanoid Desktop Companion (Windows)
 
-> **Note:** `Aira` is a configurable temporary project name. You can rename the companion at any time by editing [`config/app.config.json`](config/app.config.json).
+> **Note:** `Aira` is a configurable temporary project name. Rename the companion in [`config/app.config.json`](config/app.config.json) and customize her persona inside **Chat & Brain → Personality**.
 
-An open-source, zero-budget anime humanoid desktop companion for Windows 10/11 built with **Electron**, **React**, **TypeScript**, **Vite**, **Three.js**, and **`@pixiv/three-vrm`**, engineered to run smoothly on modest integrated-graphics laptops (e.g., Intel Core i5-8265U / Intel UHD Graphics 620 / 12 GB RAM).
+A standalone, zero-budget 3D anime humanoid AI desktop companion for Windows 10/11 designed for everyday users on modest integrated-graphics laptops (e.g., Intel Core i5-8265U / Intel UHD Graphics 620 / 12 GB RAM).
 
----
-
-## Features (Phase 1 + Phase 2)
-
-- **Real 3D VRM Humanoid Renderer**: Loads both **VRM 0.x** and **VRM 1.0** `.vrm` anime character models directly inside the transparent Windows desktop overlay using Three.js and `@pixiv/three-vrm`.
-- **Modular Procedural Animation & Expression System**: Supports all 13 companion states (`IDLE`, `WALKING`, `REACTING`, `DRAGGING`, `THINKING`, `TALKING`, `LISTENING`, `HAPPY`, `SAD`, `ANGRY`, `CONFUSED`, `SURPRISED`, `SLEEPING`) with natural breathing, blinking, cursor head/eye tracking, articulated walking stride, and smooth VRM blendshape/expression interpolation.
-- **Character Import & Settings Panel (`⚙`)**:
-  - Import `.vrm` files from your computer via the native Windows file picker (stored locally in your Electron `userData` folder).
-  - Switch between multiple imported VRM characters, reload the active model, or switch back to the ultra-light **2D SVG fallback avatar** anytime.
-  - Adjust character scale (`70%` – `140%`) and rendering quality (`Low` / `Balanced` / `High`), persisted automatically across restarts.
-  - Inspect embedded VRM metadata (model title, VRM version, bone/expression counts, and license summary) and preview all emotional/animation states.
-- **Automatic Graceful Fallback**: Starts cleanly with the lightweight Phase 1 2D SVG avatar if no VRM model is imported yet, and automatically falls back if a `.vrm` file fails to load or WebGL becomes unavailable.
-- **Full Desktop Overlay Integration**: Transparent frameless window, smart click-through on empty pixels, click reactions & witty speech bubbles, smooth dragging clamped to usable desktop work areas, horizontal taskbar strolling with automatic edge turns, always-on-top toggle, Windows System Tray menu, and **`Ctrl + Shift + H`** hide/restore shortcut.
+**End-user goal:** Download Aira → Install Aira → Open Aira → Complete optional in-app AI model setup → Talk to Aira — with **no separate Ollama, Python, Node.js, Git, or terminal setup required**.
 
 ---
 
-## Prerequisites
+## Self-Contained AI Engine Architecture
 
-- **Windows 10 / 11**
-- **Node.js** (v20+ recommended; tested with v24.x) and **npm**
+| Component | Technology | License | Role |
+| --- | --- | --- | --- |
+| **Desktop Shell & Overlay** | Electron + React + TypeScript + Vite | MIT | Transparent click-through desktop companion + Chat/Setup window + Process Manager |
+| **3D Humanoid Renderer** | Three.js + `@pixiv/three-vrm` | MIT | VRM 0.x / 1.0 character rendering, 13-state procedural animations, facial expressions + 2D SVG fallback |
+| **Bundled Local AI Runtime** | `ggml-org/llama.cpp` (`llama-server.exe` Windows CPU x64) | **MIT** | Hidden local inference server (`127.0.0.1:8766`) managed by Electron; isolated process so inference crashes never crash Aira |
+| **Packaged AI Backend** | Python FastAPI + SQLite packaged via **PyInstaller** (`aira-backend.exe`) | MIT / GPLv2 w/ bootloader exception | Hidden local API (`127.0.0.1:8765`) handling personality, emotional inertia, conversations, privacy guard, and SQLite memory with zero system Python required |
+| **On-Demand Local Models** | Curated **Apache-2.0** quantized GGUF models downloaded in-app | **Apache-2.0** | Stored in `%APPDATA%` outside install dir; verified with GGUF header + SHA-256 checksum |
+| **Windows Installer** | `electron-builder` (NSIS) | MIT | Packages Electron + bundled `llama-server.exe` + bundled `aira-backend.exe`; preserves user models & memories across updates |
 
----
-
-## Installation & Running
-
-1. Install dependencies:
-
-   ```bash
-   npm install
-   ```
-
-2. Run in development mode (Vite hot-reload + Electron desktop overlay):
-
-   ```bash
-   npm run dev
-   ```
-
-3. Or build and launch the production bundle locally:
-
-   ```bash
-   npm start
-   ```
+### Why This Architecture?
+- **No external dependencies for end users**: `llama-server.exe` and `aira-backend.exe` are bundled inside `resources/` and automatically started/monitored/restarted/shut down invisibly (`windowsHide: true`) by Electron's [`EmbeddedRuntimeManager`](electron/runtimeManager.ts).
+- **Process isolation & crash recovery**: Running `llama-server.exe` outside Electron's main process prevents native ABI breakage and ensures an OOM or model error never crashes Aira's desktop overlay.
+- **Provider-independent**: Built-in `local_embedded` (`llama.cpp`) is the default, while optional **Ollama** and **OpenAI-compatible** providers remain pluggable in **Personality → Active Provider**.
+- **Update-safe user data**: Downloaded `.gguf` models, imported `.vrm` characters, SQLite database (`aira_memory.db`), and settings are stored strictly in Electron's `userData` folder (`%APPDATA%\ai-humanoid-desktop-companion\`), outside the program installation folder (`deleteAppDataOnUninstall: false`).
 
 ---
 
-## How to Import a 3D VRM Character
+## Curated Local Models (100% Apache-2.0 Commercial-Safe)
 
-1. Launch Aira (`npm run dev` or `npm start`).
-2. Hover over the companion and click the **`⚙`** button on the bottom control dock (or right-click the **System Tray icon → Character Settings**).
-3. Click **`+ Import .vrm`** and select any `.vrm` file on your PC.
-4. Aira validates the file, copies it locally into your app profile (`%APPDATA%\ai-humanoid-desktop-companion\character-data\models\`), and renders it immediately in 3D.
-5. Use the **Scale** slider, **Render Quality** selector, and **Animation & Mood Preview** chips to test expressions and poses, or click **2D Fallback** anytime to return to the ultra-light SVG avatar.
+Models are **not** bundled inside the installer (keeping the installer compact). Instead, Aira's in-app **Models & Setup** tab inspects your CPU, RAM, and free disk space, recommends a safe model, asks explicit permission (showing exact size and `huggingface.co` source URL), downloads with live progress, verifies **GGUF magic header + SHA-256 checksum**, starts the built-in engine automatically, and offers a 1-click **Run Test Conversation**:
 
-### Supported VRM Requirements
+| Model | File Size | Min Total RAM | Est. Runtime RAM | License | Notes |
+| --- | --- | --- | --- | --- | --- |
+| **Qwen 2.5 0.5B Instruct (`Q4_K_M`)** | 469 MB | 4 GB | ~0.9 GB | **Apache-2.0** | Ultra-light, fastest download & CPU replies |
+| **Qwen 2.5 1.5B Instruct (`Q4_K_M`)** *(Recommended)* | 1.04 GB | 8 GB | ~1.7 GB | **Apache-2.0** | Best balance of coding help, personality & CPU speed on 8–12 GB laptops |
+| **SmolLM2 1.7B Instruct (`Q4_K_M`)** | 1.01 GB | 8 GB | ~1.7 GB | **Apache-2.0** | Conversational alternative by HuggingFaceTB |
 
-- **Format**: Standard `.vrm` binary (glTF 2.0 GLB) — supports both **VRM 0.x** and **VRM 1.0**.
-- **Rig**: Standard VRM humanoid bone hierarchy (hips, spine, chest, neck, head, arms, legs; optional eye/shoulder/spring bones).
-- **Expressions**: Standard VRM expression presets (`happy`/`joy`, `angry`, `sad`/`sorrow`, `surprised`, `relaxed`/`fun`, `blink`, `aa`, `ih`, `ou`). Missing expressions are skipped gracefully without errors.
-- **Recommended Size for Intel UHD 620**: Under 25 MB and under ~30,000 triangles for best frame pacing (hard safety cap: 120 MB).
+> **License transparency note:** `Qwen2.5-3B-Instruct` was intentionally excluded from the default catalog because it uses the non-commercial *Qwen Research License* rather than Apache-2.0.
 
-### Obtaining Legally Usable Free VRM Models (License Notes)
-
-Aira does **not** bundle third-party proprietary models in this repository. Always check a model's license before redistributing or using it commercially (Aira displays the model's embedded VRM metadata inside **Character & 3D Settings**):
-
-1. **VRoid Studio (Optional Free Tool by pixiv)** — Beginner-friendly anime character creator (no Blender required; exports `.vrm` directly):
-   - Specific pixiv sample models explicitly marked **CC0** waive copyright completely (free for personal, commercial, and redistribution use).
-   - Standard VRoid Studio preset models/assets are **not CC0** (pixiv retains base copyright), though pixiv's terms broadly permit personal and commercial use of exported characters (subject to VRoid terms—do not redistribute raw presets to build a competing character creator).
-2. **VRoid Hub (`hub.vroid.com`)** — Large library of free community VRM models:
-   - Licenses are set **per model** by each creator. Filter for models that allow download and verify each model's **Commercial Use**, **Modification**, and **Redistribution** flags before using.
-3. **Official VRM Specification / `three-vrm` Sample Models** — Great for local developer testing:
-   - `VRM1_Constraint_Twist_Sample.vrm` in [`pixiv/three-vrm`](https://github.com/pixiv/three-vrm) (`packages/three-vrm/examples/models/`)
-   - `Seed-san.vrm` in [`vrm-c/vrm-specification`](https://github.com/vrm-c/vrm-specification) (`samples/Seed-san/vrm/`) — **Note:** Seed-san is governed by the **VRM Public License 1.0 / VirtualCast terms**, *not* CC0. Always verify its embedded metadata before any redistribution or commercial use.
+### Observed Local CPU Benchmark (Intel Core i5-8265U / 11.88 GB RAM / Integrated UHD 620)
+- Tested end-to-end with bundled `llama-server.exe` (`-c 2048 -t 4`) + standalone PyInstaller `aira-backend.exe` + verified `Qwen2.5-0.5B-Instruct (Q4_K_M)` (zero Ollama, zero system Python):
+  - **SHA-256 Verification**: Passed
+  - **Combined Cold Startup**: `10.61s`
+  - **Memory Usage**: `llama-server.exe` `540.3 MB` RAM + `aira-backend.exe` `77.7 MB` RAM (`~618 MB` total)
+  - **End-to-end Memory-Injected Reply**: `200 OK`, `memories_used: 1` (observed `~1.6 tok/s` while `electron-builder` NSIS compression was heavily saturating the CPU concurrently; idle CPU throughput is higher, and SSE token streaming shows output incrementally).
 
 ---
 
-## Performance Settings (Optimized for Intel UHD 620)
+## Developer Setup & Building the Windows Installer
 
-| Preset | Target FPS | Max DPR | Antialiasing | Best For |
-| --- | --- | --- | --- | --- |
-| **Low** | 24 FPS | `1.0x` | Off | Battery life / heavy multitasking |
-| **Balanced** *(Default)* | 30 FPS | `1.25x` | On | Everyday use on Intel Core i5-8265U + UHD 620 |
-| **High** | 45 FPS | `1.75x` | On | Crisper edges when plugged in |
+### 1. Prerequisites (Developers Only — End Users Need None of These)
+- Windows 10 / 11
+- Node.js (v20+) & npm
+- Python (3.11+)
 
-Additional built-in optimizations:
-- **Lazy-loaded 3D engine**: Three.js and `@pixiv/three-vrm` are code-split and only loaded when 3D VRM mode is active.
-- **Zero shadow maps & zero heavy post-processing**: Uses a lightweight 2-light setup (`HemisphereLight` + `DirectionalLight`) with `powerPreference: 'low-power'`.
-- **Automatic pause when hidden**: Rendering pauses completely when the companion is hidden to the System Tray.
-- **Proper GPU resource disposal**: Switching or reloading VRM models calls `VRMUtils.deepDispose` to prevent texture/geometry memory leaks.
+### 2. Install Development Dependencies
 
----
+```bash
+npm install
+python -m venv backend\.venv
+.\backend\.venv\Scripts\pip.exe install -r backend\requirements.txt pyinstaller
+```
 
-## Available Scripts
+### 3. Fetch Bundled `llama.cpp` Runtime & Package Standalone Backend
+
+```bash
+# Downloads official MIT ggml-org/llama.cpp Windows x64 CPU llama-server.exe + DLLs
+npm run fetch:runtime
+
+# Packages FastAPI backend into build-resources/backend/aira-backend/aira-backend.exe
+npm run build:backend
+```
+
+### 4. Run in Development or Build the Windows NSIS Installer
+
+```bash
+# Development mode (Electron auto-manages backend & local llama-server.exe)
+npm run dev
+
+# Build full standalone Windows NSIS installer -> release/Aira-Setup-0.4.0.exe
+npm run dist:win
+```
+
+### Available Scripts
 
 | Command | Description |
 | --- | --- |
-| `npm run dev` | Starts Vite dev server and launches the Electron overlay |
-| `npm run build` | Builds both the code-split React/Three.js renderer (`dist/`) and Electron main/preload (`dist-electron/`) |
-| `npm start` | Builds the project and launches Electron |
-| `npm run typecheck` | Runs TypeScript checks for both renderer and Electron processes |
-| `npm test` | Runs the Vitest unit test suite |
+| `npm run dev` | Runs Vite + Electron (Electron auto-starts local backend & built-in `llama-server.exe`) |
+| `npm run fetch:runtime` | Downloads MIT `ggml-org/llama.cpp` Windows CPU binaries into `build-resources/runtime/` |
+| `npm run build:backend` | Builds standalone `aira-backend.exe` via PyInstaller into `build-resources/backend/` |
+| `npm run build` | Builds React/Three.js renderer (`dist/`) and Electron main/preload (`dist-electron/`) |
+| `npm run dist:win` | Builds full Windows NSIS installer (`release/Aira-Setup-0.4.0.exe`) |
+| `npm run typecheck` | Runs TypeScript checks for renderer & Electron |
+| `npm test` | Runs Vitest unit tests (27 tests across 6 suites) |
+| `npm run test:backend` | Runs Python pytest suite (5 backend integration & privacy tests) |
 
 ---
 
-## Project Structure
+## Privacy, Memory & Security
 
-```text
-├── config/
-│   └── app.config.json               # Configurable app name, window, movement & shortcut settings
-├── electron/
-│   ├── bounds.ts                     # Pure desktop work-area clamping & horizontal step math
-│   ├── characterStore.ts             # VRM validation, local storage & persisted character settings
-│   ├── config.ts                     # Runtime configuration loader with safe fallbacks
-│   ├── main.ts                       # Electron main process, transparent window, IPC, tray & shortcut
-│   ├── preload.ts                    # Context-isolated secure IPC bridge (window.companionAPI)
-│   └── trayIcon.ts                   # Programmatic 32x32 PNG tray emblem
-├── src/
-│   ├── components/
-│   │   ├── AnimeAvatar.tsx           # Lightweight 2D SVG fallback humanoid
-│   │   ├── CharacterSettingsPanel.tsx# Compact VRM import, character switcher, scale & quality UI
-│   │   ├── ControlDock.tsx           # Minimal hover dock (Walk/Stop, Settings, Pin, Hide, Exit)
-│   │   ├── SpeechBubble.tsx          # Dark futuristic translucent speech/thought bubble
-│   │   └── VrmCanvas.tsx             # Lazy-loaded transparent Three.js + three-vrm renderer
-│   ├── config/
-│   │   └── appConfig.ts              # Renderer config loader
-│   ├── data/
-│   │   └── personalityLines.ts       # Independent personality line bank (separate from renderer)
-│   ├── state/
-│   │   └── companionStateMachine.ts  # 13-state companion state machine
-│   ├── styles/
-│   │   └── companion.css             # Dark futuristic theme & compact settings styling
-│   ├── types/
-│   │   └── companion.ts              # Shared TypeScript definitions
-│   ├── vrm/
-│   │   ├── qualityPresets.ts         # Intel UHD 620 hardware rendering presets
-│   │   ├── vrmAnimator.ts            # Procedural humanoid animation for all 13 states (VRM 0.x & 1.0)
-│   │   ├── vrmExpressionController.ts# Smooth VRM expression/blendshape & blink controller
-│   │   └── vrmLoader.ts              # GLTFLoader + VRMLoaderPlugin parser, auto-framing & disposal
-│   ├── App.tsx                       # Overlay orchestration, click-through, drag & walking loop
-│   └── main.tsx                      # React entry point
-├── tests/                            # Vitest unit tests
-├── DEVELOPMENT_STATUS.md             # Live phase tracker, completed features & next steps
-└── README.md
-```
-
----
-
-## Dependencies & Zero-Budget Compliance
-
-- **Runtime**: `react`, `react-dom`, `three` (MIT), `@pixiv/three-vrm` (MIT)
-- **Development**: `electron`, `vite`, `@vitejs/plugin-react`, `typescript`, `@types/three`, `vitest`, `concurrently`, `wait-on`, `cross-env`
-- All dependencies are strictly free and open-source.
+- **Local-only networking by default**: `aira-backend.exe` binds to `127.0.0.1:8765`; `llama-server.exe` binds to `127.0.0.1:8766`.
+- **Transparent external connections**: The only outbound connection during setup is the permission-gated model download from `huggingface.co` (exact URL shown before downloading).
+- **User-approved SQLite memory**: Aira never silently saves every message; sensitive credentials (passwords, API keys, JWT/GitHub tokens, private keys, payment numbers) are blocked automatically.
+- **No arbitrary shell execution**: The AI has zero access to OS shell execution.

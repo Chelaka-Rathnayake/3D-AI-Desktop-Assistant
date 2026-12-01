@@ -7,6 +7,7 @@ interface ControlDockProps {
   visible: boolean;
   shortcutLabel: string;
   onToggleWalk: () => void;
+  onOpenChat: () => void;
   onToggleSettings: () => void;
   onToggleAlwaysOnTop: () => void;
   onHide: () => void;
@@ -22,6 +23,7 @@ export const ControlDock: React.FC<ControlDockProps> = ({
   visible,
   shortcutLabel,
   onToggleWalk,
+  onOpenChat,
   onToggleSettings,
   onToggleAlwaysOnTop,
   onHide,
@@ -47,6 +49,15 @@ export const ControlDock: React.FC<ControlDockProps> = ({
           {isWalking ? '■' : '▶'}
         </span>
         <span>{isWalking ? 'Stop' : 'Walk'}</span>
+      </button>
+
+      <button
+        type="button"
+        className="dock-btn dock-btn--accent"
+        onClick={onOpenChat}
+        title="Open AI Chat, Memory & Personality window"
+      >
+        <span aria-hidden="true">💬</span>
       </button>
 
       <button
