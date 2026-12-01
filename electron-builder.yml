@@ -1,0 +1,33 @@
+appId: com.aira.desktop.companion
+productName: Aira Desktop Companion
+copyright: Copyright © 2026 Aira Project
+directories:
+  output: release
+files:
+  - dist/**/*
+  - dist-electron/**/*
+  - config/app.config.json
+  - package.json
+extraResources:
+  - from: build-resources/runtime
+    to: runtime
+    filter:
+      - "**/*"
+  - from: build-resources/backend/aira-backend
+    to: backend/aira-backend
+    filter:
+      - "**/*"
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: Aira-Setup-${version}.${ext}
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: Aira Desktop Companion
+  deleteAppDataOnUninstall: false

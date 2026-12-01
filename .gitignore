@@ -5,6 +5,9 @@ node_modules/
 dist/
 dist-electron/
 release/
+build-resources/
+backend/build/
+backend/dist/
 
 # Logs & OS files
 *.log
@@ -19,3 +22,10 @@ Thumbs.db
 # IDE
 .vscode/*
 !.vscode/extensions.json
+
+# Python backend
+backend/.venv/
+backend/data/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/

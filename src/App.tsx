@@ -19,6 +19,7 @@ import {
 import type {
   AppConfig,
   CharacterSettings,
+  CompanionExpression,
   CompanionState,
   RenderQuality,
   SpeechMessage,
@@ -82,19 +83,21 @@ export const App: React.FC = () => {
     activeVrmCharacter !== null &&
     !webglUnavailable;
 
-  const speak = useCallback(
+  const speakText = useCallback(
     (
-      category: PersonalityCategory,
+      text: string,
       tone: 'normal' | 'thought' = 'normal',
       durationMs = SPEECH_AUTO_DISMISS_MS,
     ) => {
+      const clean = text.trim();
+      if (!clean) return;
       if (speechTimerRef.current !== null) {
         window.clearTimeout(speechTimerRef.current);
       }
       const nextId = speechIdRef.current++;
       setSpeech({
         id: nextId,
-        text: pickPersonalityLine(category),
+        text: clean,
         tone,
       });
 
@@ -104,6 +107,17 @@ export const App: React.FC = () => {
       }, durationMs);
     },
     [],
+  );
+
+  const speak = useCallback(
+    (
+      category: PersonalityCategory,
+      tone: 'normal' | 'thought' = 'normal',
+      durationMs = SPEECH_AUTO_DISMISS_MS,
+    ) => {
+      speakText(pickPersonalityLine(category), tone, durationMs);
+    },
+    [speakText],
   );
 
   const dismissSpeech = useCallback(() => {
@@ -228,6 +242,10 @@ export const App: React.FC = () => {
     },
     [updateClickThrough],
   );
+
+  const handleOpenChat = useCallback(() => {
+    window.companionAPI?.openChatWindow();
+  }, []);
 
   const handleToggleSettings = useCallback(() => {
     void setSettingsOpenSafe(!settingsOpen);
@@ -402,11 +420,118 @@ export const App: React.FC = () => {
         void handleToggleAlwaysOnTop();
       } else if (action === 'open-character-settings') {
         void setSettingsOpenSafe(true);
+      } else if (action === 'open-chat') {
+        handleOpenChat();
       } else if (action === 'shown') {
         speak('returnFromHide', 'normal', 4000);
       }
     });
-  }, [handleToggleWalk, handleToggleAlwaysOnTop, setSettingsOpenSafe, speak]);
+  }, [handleToggleWalk, handleToggleAlwaysOnTop, handleOpenChat, setSettingsOpenSafe, speak]);
+
+  // Listen to Phase 3 AI Brain live state events (THINKING -> TALKING -> EMOTIONAL REPLY -> IDLE)
+  useEffect(() => {
+    if (!window.companionAPI?.onCompanionAiEvent) return undefined;
+
+    const validStates: ReadonlySet<string> = new Set([
+      'IDLE',
+      'WALKING',
+      'REACTING',
+      'DRAGGING',
+      'THINKING',
+      'TALKING',
+      'LISTENING',
+      'HAPPY',
+      'SAD',
+      'ANGRY',
+      'CONFUSED',
+      'SURPRISED',
+      'SLEEPING',
+    ]);
+    const validExpressions: ReadonlySet<string> = new Set([
+      'neutral',
+      'happy',
+      'smug',
+      'surprised',
+      'annoyed',
+      'sad',
+      'angry',
+      'confused',
+      'thinking',
+      'sleeping',
+      'talking',
+    ]);
+
+    return window.companionAPI.onCompanionAiEvent((aiEvent) => {
+      if (reactionTimerRef.current !== null) {
+        window.clearTimeout(reactionTimerRef.current);
+        reactionTimerRef.current = null;
+      }
+
+      if (aiEvent.type === 'thinking') {
+        setMachine((prev) => ({
+          ...prev,
+          state: 'THINKING',
+          expression: 'thinking',
+          wasWalkingBeforeInterrupt:
+            prev.state === 'WALKING' || prev.wasWalkingBeforeInterrupt,
+        }));
+        return;
+      }
+
+      if (aiEvent.type === 'talking') {
+        setMachine((prev) => ({
+          ...prev,
+          state: 'TALKING',
+          expression: 'talking',
+          wasWalkingBeforeInterrupt:
+            prev.state === 'WALKING' || prev.wasWalkingBeforeInterrupt,
+        }));
+        return;
+      }
+
+      if (aiEvent.type === 'reply') {
+        if (aiEvent.bubbleText) {
+          speakText(aiEvent.bubbleText, 'normal', 6400);
+        }
+
+        const nextState = (
+          aiEvent.companionState && validStates.has(aiEvent.companionState)
+            ? aiEvent.companionState
+            : 'HAPPY'
+        ) as CompanionState;
+        const nextExpr = (
+          aiEvent.companionExpression && validExpressions.has(aiEvent.companionExpression)
+            ? aiEvent.companionExpression
+            : 'neutral'
+        ) as CompanionExpression;
+
+        setMachine((prev) => ({
+          ...prev,
+          state: nextState,
+          expression: nextExpr,
+        }));
+
+        // Naturally return to IDLE (or resume WALKING) after displaying the emotional reaction
+        reactionTimerRef.current = window.setTimeout(() => {
+          setMachine((prev) => ({
+            ...prev,
+            state: prev.wasWalkingBeforeInterrupt ? 'WALKING' : 'IDLE',
+            expression: 'neutral',
+          }));
+          reactionTimerRef.current = null;
+        }, 4600);
+        return;
+      }
+
+      if (aiEvent.type === 'idle') {
+        setMachine((prev) => ({
+          ...prev,
+          state: prev.wasWalkingBeforeInterrupt ? 'WALKING' : 'IDLE',
+          expression: 'neutral',
+        }));
+      }
+    });
+  }, [speakText]);
 
   // Horizontal desktop walking loop (throttled for modest CPU / Intel UHD 620)
   useEffect(() => {
@@ -554,6 +679,23 @@ export const App: React.FC = () => {
         });
 
         speak(nextClickCount >= 4 ? 'rapidPoke' : 'click', 'normal', 4600);
+
+        // If the local AI backend + LLM are online, upgrade the desktop bubble with an AI quip
+        if (window.companionAPI?.aiDesktopReact) {
+          void window.companionAPI
+            .aiDesktopReact({
+              trigger: nextClickCount >= 4 ? 'rapid_poke' : 'click',
+              click_count: nextClickCount,
+            })
+            .then((res) => {
+              if (res.ok && res.data?.text) {
+                speakText(res.data.text, 'normal', 5200);
+              }
+            })
+            .catch(() => {
+              // Keep local Phase 1/2 personality line cleanly when backend is offline
+            });
+        }
 
         if (reactionTimerRef.current !== null) {
           window.clearTimeout(reactionTimerRef.current);
@@ -705,6 +847,7 @@ export const App: React.FC = () => {
           visible={isHovering || settingsOpen || machine.state === 'REACTING'}
           shortcutLabel={shortcutLabel}
           onToggleWalk={handleToggleWalk}
+          onOpenChat={handleOpenChat}
           onToggleSettings={handleToggleSettings}
           onToggleAlwaysOnTop={handleToggleAlwaysOnTop}
           onHide={handleHide}

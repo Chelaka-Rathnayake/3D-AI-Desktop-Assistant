@@ -1,15 +1,42 @@
 import { contextBridge, ipcRenderer } from 'electron';
+import type { BackendApiResult } from './aiClient';
 import type {
   CharacterSettings,
   CharacterSettingsPatch,
   ImportedCharacter,
 } from './characterStore';
 
+import type { HardwareProfile, ModelRecommendation } from './hardware';
+import type {
+  ManagedModelInfo,
+  ModelDownloadProgress,
+  RuntimeConfig,
+  RuntimeConfigPatch,
+} from './modelManager';
+import type { RuntimeStatusSnapshot } from './runtimeManager';
+
+export interface RuntimeOverview {
+  hardware: HardwareProfile;
+  recommendation: ModelRecommendation;
+  config: RuntimeConfig;
+  status: RuntimeStatusSnapshot;
+  models: ManagedModelInfo[];
+}
+
+export interface RuntimeTestResult {
+  ok: boolean;
+  reply?: string;
+  latencyMs?: number;
+  estimatedTokensPerSec?: number;
+  error?: string;
+}
+
 export type TrayAction =
   | 'toggle-walk'
   | 'toggle-always-on-top'
   | 'reset-position'
   | 'open-character-settings'
+  | 'open-chat'
   | 'shown';
 
 export interface ImportVrmResult {
@@ -17,6 +44,20 @@ export interface ImportVrmResult {
   settings?: CharacterSettings;
   imported?: ImportedCharacter;
   error?: string;
+}
+
+export interface CompanionAiEvent {
+  type: 'thinking' | 'talking' | 'reply' | 'idle';
+  bubbleText?: string;
+  emotion?: string;
+  companionState?: string;
+  companionExpression?: string;
+}
+
+export interface ChatStreamEvent {
+  streamId: string;
+  type: 'meta' | 'token' | 'done' | 'error';
+  payload: Record<string, unknown>;
 }
 
 export interface CompanionBridge {
@@ -39,6 +80,53 @@ export interface CompanionBridge {
   readVrmModelBytes: (characterId: string) => Promise<Uint8Array>;
   removeImportedCharacter: (characterId: string) => Promise<CharacterSettings>;
   reportSmokeTestStatus: (result: { ok: boolean; detail: string }) => void;
+
+  // Phase 3: Local AI Brain, Personality, Conversation & Memory API
+  openChatWindow: () => void;
+  onCompanionAiEvent: (callback: (event: CompanionAiEvent) => void) => () => void;
+  aiHealth: () => Promise<BackendApiResult<unknown>>;
+  aiGetSettings: () => Promise<BackendApiResult<unknown>>;
+  aiUpdateSettings: (patch: unknown) => Promise<BackendApiResult<unknown>>;
+  aiGetEmotion: () => Promise<BackendApiResult<unknown>>;
+  aiListConversations: () => Promise<BackendApiResult<unknown>>;
+  aiCreateConversation: (title?: string) => Promise<BackendApiResult<unknown>>;
+  aiGetConversation: (conversationId: string) => Promise<BackendApiResult<unknown>>;
+  aiClearConversation: (conversationId: string) => Promise<BackendApiResult<unknown>>;
+  aiDeleteConversation: (conversationId: string) => Promise<BackendApiResult<unknown>>;
+  aiListMemories: () => Promise<BackendApiResult<unknown>>;
+  aiAddMemory: (payload: {
+    category: string;
+    content: string;
+    source_conversation_id?: string | null;
+  }) => Promise<BackendApiResult<unknown>>;
+  aiDeleteMemory: (memoryId: number) => Promise<BackendApiResult<unknown>>;
+  aiClearMemories: () => Promise<BackendApiResult<unknown>>;
+  aiSetMemoryEnabled: (enabled: boolean) => Promise<BackendApiResult<unknown>>;
+  aiStartChatStream: (payload: {
+    streamId: string;
+    conversation_id?: string | null;
+    message: string;
+  }) => void;
+  aiCancelChatStream: () => void;
+  onAiStreamEvent: (callback: (event: ChatStreamEvent) => void) => () => void;
+  aiDesktopReact: (payload: {
+    trigger: 'click' | 'rapid_poke' | 'greeting' | 'return_from_hide';
+    click_count?: number;
+  }) => Promise<BackendApiResult<unknown>>;
+
+  // Self-contained AI Runtime & Model Manager API
+  runtimeGetOverview: () => Promise<RuntimeOverview>;
+  runtimeStartEngine: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeStopEngine: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeRestartBackend: () => Promise<{ ok: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeSelectModel: (modelId: string) => Promise<{ ok: boolean; status: RuntimeStatusSnapshot; error?: string }>;
+  runtimeDownloadModel: (modelId: string) => Promise<{ ok: boolean; error?: string }>;
+  runtimeCancelDownload: () => void;
+  runtimeDeleteModel: (modelId: string) => Promise<{ deleted: boolean; status: RuntimeStatusSnapshot }>;
+  runtimeUpdateConfig: (patch: RuntimeConfigPatch) => Promise<RuntimeConfig>;
+  runtimeTestConversation: () => Promise<RuntimeTestResult>;
+  onRuntimeStatus: (callback: (status: RuntimeStatusSnapshot) => void) => () => void;
+  onModelDownloadProgress: (callback: (progress: ModelDownloadProgress) => void) => () => void;
 }
 
 const companionAPI: CompanionBridge = {
@@ -87,6 +175,86 @@ const companionAPI: CompanionBridge = {
     ipcRenderer.invoke('character:remove-model', String(characterId)),
   reportSmokeTestStatus: (result: { ok: boolean; detail: string }) => {
     ipcRenderer.send('companion:smoke-test-status', result);
+  },
+
+  // Phase 3 AI Brain IPC
+  openChatWindow: () => {
+    ipcRenderer.send('companion:open-chat');
+  },
+  onCompanionAiEvent: (callback: (event: CompanionAiEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: CompanionAiEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on('companion:ai-event', listener);
+    return () => {
+      ipcRenderer.removeListener('companion:ai-event', listener);
+    };
+  },
+  aiHealth: () => ipcRenderer.invoke('ai:health'),
+  aiGetSettings: () => ipcRenderer.invoke('ai:get-settings'),
+  aiUpdateSettings: (patch: unknown) => ipcRenderer.invoke('ai:update-settings', patch),
+  aiGetEmotion: () => ipcRenderer.invoke('ai:get-emotion'),
+  aiListConversations: () => ipcRenderer.invoke('ai:list-conversations'),
+  aiCreateConversation: (title?: string) => ipcRenderer.invoke('ai:create-conversation', title),
+  aiGetConversation: (conversationId: string) =>
+    ipcRenderer.invoke('ai:get-conversation', String(conversationId)),
+  aiClearConversation: (conversationId: string) =>
+    ipcRenderer.invoke('ai:clear-conversation', String(conversationId)),
+  aiDeleteConversation: (conversationId: string) =>
+    ipcRenderer.invoke('ai:delete-conversation', String(conversationId)),
+  aiListMemories: () => ipcRenderer.invoke('ai:list-memories'),
+  aiAddMemory: (payload) => ipcRenderer.invoke('ai:add-memory', payload),
+  aiDeleteMemory: (memoryId: number) => ipcRenderer.invoke('ai:delete-memory', Number(memoryId)),
+  aiClearMemories: () => ipcRenderer.invoke('ai:clear-memories'),
+  aiSetMemoryEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke('ai:set-memory-enabled', Boolean(enabled)),
+  aiStartChatStream: (payload) => {
+    ipcRenderer.send('ai:start-stream', payload);
+  },
+  aiCancelChatStream: () => {
+    ipcRenderer.send('ai:cancel-stream');
+  },
+  onAiStreamEvent: (callback: (event: ChatStreamEvent) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, payload: ChatStreamEvent) => {
+      callback(payload);
+    };
+    ipcRenderer.on('ai:stream-event', listener);
+    return () => {
+      ipcRenderer.removeListener('ai:stream-event', listener);
+    };
+  },
+  aiDesktopReact: (payload) => ipcRenderer.invoke('ai:desktop-react', payload),
+
+  // Self-contained AI Runtime & Model Manager API
+  runtimeGetOverview: () => ipcRenderer.invoke('runtime:get-overview'),
+  runtimeStartEngine: () => ipcRenderer.invoke('runtime:start-engine'),
+  runtimeStopEngine: () => ipcRenderer.invoke('runtime:stop-engine'),
+  runtimeRestartBackend: () => ipcRenderer.invoke('runtime:restart-backend'),
+  runtimeSelectModel: (modelId: string) => ipcRenderer.invoke('runtime:select-model', String(modelId)),
+  runtimeDownloadModel: (modelId: string) => ipcRenderer.invoke('runtime:download-model', String(modelId)),
+  runtimeCancelDownload: () => {
+    ipcRenderer.send('runtime:cancel-download');
+  },
+  runtimeDeleteModel: (modelId: string) => ipcRenderer.invoke('runtime:delete-model', String(modelId)),
+  runtimeUpdateConfig: (patch: RuntimeConfigPatch) => ipcRenderer.invoke('runtime:update-config', patch),
+  runtimeTestConversation: () => ipcRenderer.invoke('runtime:test-conversation'),
+  onRuntimeStatus: (callback: (status: RuntimeStatusSnapshot) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, status: RuntimeStatusSnapshot) => {
+      callback(status);
+    };
+    ipcRenderer.on('runtime:status', listener);
+    return () => {
+      ipcRenderer.removeListener('runtime:status', listener);
+    };
+  },
+  onModelDownloadProgress: (callback: (progress: ModelDownloadProgress) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, progress: ModelDownloadProgress) => {
+      callback(progress);
+    };
+    ipcRenderer.on('runtime:download-progress', listener);
+    return () => {
+      ipcRenderer.removeListener('runtime:download-progress', listener);
+    };
   },
 };
 
