@@ -8,12 +8,20 @@ import {
   nativeImage,
   safeStorage,
   screen,
+  shell,
   Tray,
 } from 'electron';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { LocalAiBackendClient } from './aiClient';
+import { SafeAutomationManager } from './automation/automationManager';
+import type {
+  AutomationExecutionResult,
+  AutomationPermissionsPatch,
+  AutomationToolRequest,
+} from './automation/types';
 import {
   clampPositionToWorkArea,
   computeSettingsCollapsedBounds,
@@ -68,6 +76,7 @@ let config: AppConfig = loadAppConfig();
 let aiClient: LocalAiBackendClient = new LocalAiBackendClient(config.backend.url);
 let runtimeManager: EmbeddedRuntimeManager | null = null;
 let credentialStore: SecureCredentialStore | null = null;
+let automationManager: SafeAutomationManager | null = null;
 let cachedActiveProvider: string = 'local_embedded';
 let activeStreamAbort: AbortController | null = null;
 let activeDownloadAbort: AbortController | null = null;
@@ -376,6 +385,81 @@ function sendCompanionAiEvent(event: {
 }): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('companion:ai-event', event);
+  }
+}
+
+function createWindowsOsExecutor() {
+  return {
+    openPath: (targetPath: string) => shell.openPath(targetPath),
+    openExternal: (url: string) => shell.openExternal(url),
+    launchExecutable: (exePath: string) =>
+      new Promise<void>((resolve, reject) => {
+        try {
+          const child = spawn(exePath, [], {
+            detached: true,
+            stdio: 'ignore',
+            shell: false,
+            windowsHide: false,
+          });
+          let settled = false;
+          child.once('error', (err) => {
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+          child.once('spawn', () => {
+            if (!settled) {
+              settled = true;
+              child.unref();
+              resolve();
+            }
+          });
+        } catch (err) {
+          reject(err);
+        }
+      }),
+  };
+}
+
+function sendAutomationFeedbackToCompanion(
+  result: AutomationExecutionResult,
+  source: 'chat' | 'ui' | 'confirm',
+): void {
+  if (result.status === 'executed') {
+    if (source === 'ui' || source === 'confirm') {
+      sendCompanionAiEvent({
+        type: 'reply',
+        bubbleText: result.detail,
+        emotion: 'happy',
+        companionState: 'HAPPY',
+        companionExpression: 'happy',
+      });
+    }
+    return;
+  }
+
+  if (result.status === 'pending_confirmation') {
+    sendCompanionAiEvent({
+      type: 'reply',
+      bubbleText: 'Need your okay in Chat before I run that!',
+      emotion: 'curious',
+      companionState: 'CONFUSED',
+      companionExpression: 'thinking',
+    });
+    return;
+  }
+
+  if (result.status === 'denied' || result.status === 'failed') {
+    const shortDetail =
+      result.detail.length > 110 ? `${result.detail.slice(0, 107)}...` : result.detail;
+    sendCompanionAiEvent({
+      type: 'reply',
+      bubbleText: shortDetail,
+      emotion: 'sad',
+      companionState: 'CONFUSED',
+      companionExpression: 'thinking',
+    });
   }
 }
 
@@ -1019,6 +1103,145 @@ function registerIpcHandlers(): void {
       estimatedTokensPerSec,
     };
   });
+
+  // --- Phase 5: Safe Windows Desktop Automation IPC ---
+  ipcMain.handle('automation:get-overview', (_event, refreshApps?: boolean) => {
+    if (!automationManager) {
+      throw new Error('Automation manager is not initialized.');
+    }
+    return automationManager.getOverview(Boolean(refreshApps));
+  });
+
+  ipcMain.handle('automation:update-permissions', (_event, patch: AutomationPermissionsPatch) => {
+    if (!automationManager) {
+      throw new Error('Automation manager is not initialized.');
+    }
+    return automationManager.savePermissions(patch ?? {});
+  });
+
+  ipcMain.handle(
+    'automation:execute',
+    async (
+      _event,
+      payload: { request: AutomationToolRequest; source?: 'chat' | 'ui' },
+    ) => {
+      if (!automationManager) {
+        return {
+          ok: false,
+          status: 'failed',
+          action: payload?.request?.action ?? 'open_application',
+          summary: 'Automation unavailable',
+          detail: 'Automation manager is not initialized.',
+        };
+      }
+      const result = await automationManager.requestAction(payload?.request);
+      sendAutomationFeedbackToCompanion(result, payload?.source ?? 'chat');
+      return result;
+    },
+  );
+
+  ipcMain.handle('automation:confirm', async (_event, pendingId: string) => {
+    if (!automationManager) {
+      return {
+        ok: false,
+        status: 'failed',
+        action: 'open_application',
+        summary: 'Automation unavailable',
+        detail: 'Automation manager is not initialized.',
+      };
+    }
+    const result = await automationManager.confirmPendingAction(String(pendingId));
+    sendAutomationFeedbackToCompanion(result, 'confirm');
+    return result;
+  });
+
+  ipcMain.handle('automation:cancel', (_event, pendingId: string) => {
+    if (!automationManager) return { cancelled: false };
+    return automationManager.cancelPendingAction(String(pendingId));
+  });
+
+  ipcMain.handle('automation:stop-all', () => {
+    if (!automationManager) return { cancelledCount: 0 };
+    return automationManager.stopAllActions();
+  });
+
+  ipcMain.handle('automation:clear-log', () => {
+    automationManager?.clearActionLog();
+    return { cleared: true };
+  });
+
+  ipcMain.handle('automation:pick-custom-app', async () => {
+    if (!automationManager) {
+      return { canceled: true, error: 'Automation manager is not initialized.' };
+    }
+    const owner = chatWindow && !chatWindow.isDestroyed() ? chatWindow : mainWindow;
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: 'Select Application to Allow Aira to Launch',
+      properties: ['openFile'],
+      filters: [{ name: 'Windows Applications & Shortcuts', extensions: ['exe', 'lnk'] }],
+    };
+    const result = owner
+      ? await dialog.showOpenDialog(owner, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    try {
+      const selectedPath = result.filePaths[0];
+      const displayName = path.basename(selectedPath, path.extname(selectedPath));
+      automationManager.addCustomApp(displayName, selectedPath);
+      return { canceled: false, overview: automationManager.getOverview(true) };
+    } catch (error) {
+      return {
+        canceled: false,
+        error: error instanceof Error ? error.message : 'Failed to add custom application.',
+      };
+    }
+  });
+
+  ipcMain.handle('automation:remove-custom-app', (_event, appId: string) => {
+    if (!automationManager) {
+      throw new Error('Automation manager is not initialized.');
+    }
+    automationManager.removeCustomApp(String(appId));
+    return automationManager.getOverview(true);
+  });
+
+  ipcMain.handle('automation:pick-approved-dir', async () => {
+    if (!automationManager) {
+      return { canceled: true, error: 'Automation manager is not initialized.' };
+    }
+    const owner = chatWindow && !chatWindow.isDestroyed() ? chatWindow : mainWindow;
+    const dialogOptions: Electron.OpenDialogOptions = {
+      title: 'Select Approved Folder for Aira File Actions',
+      properties: ['openDirectory'],
+    };
+    const result = owner
+      ? await dialog.showOpenDialog(owner, dialogOptions)
+      : await dialog.showOpenDialog(dialogOptions);
+
+    if (result.canceled || result.filePaths.length === 0) {
+      return { canceled: true };
+    }
+    try {
+      automationManager.addApprovedDirectory(result.filePaths[0]);
+      return { canceled: false, overview: automationManager.getOverview(false) };
+    } catch (error) {
+      return {
+        canceled: false,
+        error: error instanceof Error ? error.message : 'Failed to add approved folder.',
+      };
+    }
+  });
+
+  ipcMain.handle('automation:remove-approved-dir', (_event, dirPath: string) => {
+    if (!automationManager) {
+      throw new Error('Automation manager is not initialized.');
+    }
+    automationManager.removeApprovedDirectory(String(dirPath));
+    return automationManager.getOverview(false);
+  });
 }
 
 app.whenReady().then(() => {
@@ -1029,6 +1252,28 @@ app.whenReady().then(() => {
   const runtimeUserDataDir = getRuntimeUserDataDir();
 
   credentialStore = new SecureCredentialStore(runtimeUserDataDir, safeStorage);
+
+  const safePath = (name: Parameters<typeof app.getPath>[0], fallback: string): string => {
+    try {
+      return app.getPath(name);
+    } catch {
+      return fallback;
+    }
+  };
+  const homeDir = safePath('home', os.homedir());
+  automationManager = new SafeAutomationManager({
+    dataDir: runtimeUserDataDir,
+    knownFolders: {
+      home: homeDir,
+      desktop: safePath('desktop', path.join(homeDir, 'Desktop')),
+      documents: safePath('documents', path.join(homeDir, 'Documents')),
+      downloads: safePath('downloads', path.join(homeDir, 'Downloads')),
+      pictures: safePath('pictures', path.join(homeDir, 'Pictures')),
+      music: safePath('music', path.join(homeDir, 'Music')),
+      videos: safePath('videos', path.join(homeDir, 'Videos')),
+    },
+    executor: createWindowsOsExecutor(),
+  });
 
   runtimeManager = new EmbeddedRuntimeManager({
     isPackaged: app.isPackaged,
@@ -1101,6 +1346,7 @@ app.on('before-quit', () => {
     activeStreamAbort.abort();
     activeStreamAbort = null;
   }
+  automationManager?.stopAllActions();
   runtimeManager?.shutdownAll();
 });
 

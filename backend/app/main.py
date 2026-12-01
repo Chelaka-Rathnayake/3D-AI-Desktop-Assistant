@@ -24,6 +24,7 @@ from .personality import (
 from .privacy import detect_memory_candidate
 from .providers.base import LLMMessage, LLMProvider, LLMProviderError
 from .providers.registry import create_provider
+from .tools import default_action_reply, extract_tool_call_and_clean_reply
 from .schemas import (
     AppSettings,
     AppSettingsPatch,
@@ -127,13 +128,20 @@ def create_app(
         memory_enabled: bool,
     ) -> ChatResponse:
         prev_emotion = db.get_emotional_state()
-        detected_emotion, clean_reply = extract_emotion_and_clean_reply(
+        reply_without_tool, proposed_action = extract_tool_call_and_clean_reply(
             raw_reply=raw_reply,
+            user_message=user_message,
+        )
+        detected_emotion, clean_reply = extract_emotion_and_clean_reply(
+            raw_reply=reply_without_tool,
             user_message=user_message,
             fallback_emotion=prev_emotion.current_emotion,
         )
         if not clean_reply:
-            clean_reply = "Hmm, my thoughts buffered for a second there. Try asking me again?"
+            if proposed_action is not None:
+                clean_reply = default_action_reply(proposed_action)
+            else:
+                clean_reply = "Hmm, my thoughts buffered for a second there. Try asking me again?"
 
         next_emotion = blend_emotional_state(prev_emotion, detected_emotion)
         saved_emotion = db.save_emotional_state(next_emotion)
@@ -176,6 +184,7 @@ def create_app(
             emotional_state=saved_emotion,
             memory_suggestion=suggestion,
             memories_used=memories_used,
+            proposed_action=proposed_action,
         )
 
     def _instantiate_provider(
@@ -415,6 +424,24 @@ def create_app(
             raw_parts: list[str] = []
             buffer = ""
             tag_resolved = False
+            tail_buffer = ""
+            in_tool_tag = False
+            tool_marker = "[tool:"
+
+            def _split_tool_stream(chunk: str) -> tuple[str, str, bool]:
+                """Splits out any [tool:... suffix so raw tool JSON never streams into chat."""
+                if not chunk:
+                    return "", "", False
+                lower = chunk.lower()
+                idx = lower.find(tool_marker)
+                if idx != -1:
+                    return chunk[:idx], "", True
+                # Hold up to len(tool_marker)-1 trailing chars if they match a prefix of '[tool:'
+                max_hold = min(len(tool_marker) - 1, len(chunk))
+                for hold in range(max_hold, 0, -1):
+                    if tool_marker.startswith(lower[-hold:]):
+                        return chunk[:-hold], chunk[-hold:], False
+                return chunk, "", False
 
             try:
                 async for token in provider.stream(
@@ -422,31 +449,47 @@ def create_app(
                     temperature=settings.provider.temperature,
                 ):
                     raw_parts.append(token)
+                    if in_tool_tag:
+                        continue
 
+                    emit_candidate = ""
                     if not tag_resolved:
                         buffer += token
                         match = _PREFIX_TAG_COMPLETE_RE.match(buffer)
                         if match:
                             tag_resolved = True
-                            remainder = buffer[match.end():]
-                            if remainder:
-                                yield _sse("token", {"text": remainder})
+                            emit_candidate = buffer[match.end():]
                             buffer = ""
                         elif len(buffer) > 26 or (
                             not buffer.lstrip().startswith("[")
                             and not _PREFIX_TAG_PARTIAL_RE.match(buffer)
                         ):
                             tag_resolved = True
-                            yield _sse("token", {"text": buffer})
+                            emit_candidate = buffer
                             buffer = ""
                     else:
-                        yield _sse("token", {"text": token})
+                        emit_candidate = token
 
-                # Flush any remaining buffered prefix if stream ended early
-                if not tag_resolved and buffer:
-                    cleaned = _PREFIX_TAG_COMPLETE_RE.sub("", buffer)
-                    if cleaned:
-                        yield _sse("token", {"text": cleaned})
+                    if emit_candidate:
+                        safe_out, tail_buffer, found_tool = _split_tool_stream(
+                            tail_buffer + emit_candidate
+                        )
+                        if found_tool:
+                            in_tool_tag = True
+                        if safe_out:
+                            yield _sse("token", {"text": safe_out})
+
+                # Flush any remaining buffered prefix/tail if stream ended cleanly without [tool:
+                if not in_tool_tag:
+                    remaining = ""
+                    if not tag_resolved and buffer:
+                        remaining += _PREFIX_TAG_COMPLETE_RE.sub("", buffer)
+                    if tail_buffer:
+                        remaining += tail_buffer
+                    if remaining:
+                        safe_out, _, _ = _split_tool_stream(remaining)
+                        if safe_out:
+                            yield _sse("token", {"text": safe_out})
 
                 result = _finalize_reply(
                     conversation_id=conv_id,

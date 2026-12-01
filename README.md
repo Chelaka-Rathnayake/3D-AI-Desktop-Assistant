@@ -93,8 +93,29 @@ npm run dist:win
 | `npm run build` | Builds React/Three.js renderer (`dist/`) and Electron main/preload (`dist-electron/`) |
 | `npm run dist:win` | Builds full Windows NSIS installer (`release/Aira-Setup-0.4.0.exe`) |
 | `npm run typecheck` | Runs TypeScript checks for renderer & Electron |
-| `npm test` | Runs Vitest unit tests (27 tests across 6 suites) |
-| `npm run test:backend` | Runs Python pytest suite (5 backend integration & privacy tests) |
+| `npm test` | Runs Vitest unit tests (34 tests across 8 suites) |
+| `npm run test:backend` | Runs Python pytest suite (15 backend, provider, privacy & tool-calling tests) |
+
+---
+
+## Safe Windows Desktop Automation (Phase 5)
+
+Aira can perform controlled Windows desktop actions through a **strict 6-action allowlist** executed exclusively by Electron's main process (`SafeAutomationManager`). The LLM **never** executes PowerShell, CMD, Python, or arbitrary shell commands—it only proposes structured JSON tool actions that Electron validates against user permissions.
+
+### Supported Actions
+1. **`open_application`** — Dynamically discovers installed Windows apps (`Calculator`, `Notepad`, `Visual Studio Code`, `Google Chrome`, `Microsoft Edge`, Start Menu shortcuts, and user-added custom `.exe`/`.lnk` apps) with zero hardcoded developer paths.
+2. **`open_folder`** — Opens `Downloads`, `Documents`, `Desktop`, `Pictures`, `Music`, `Videos`, or any user-approved folder in File Explorer.
+3. **`open_file`** — Opens non-executable files inside approved folders using their default Windows app (blocks `.exe`, `.bat`, `.cmd`, `.ps1`, `.vbs`, `.msi`, `.js`, etc., and requires confirmation by default and always for sensitive files like `.env` or `.db`).
+4. **`search_files`** — Read-only bounded filename search inside user-approved directories with clickable results and abort/cancel support.
+5. **`open_url`** — Opens strictly validated `http:`/`https:` URLs in the default browser (blocks `javascript:`, `file:`, `data:`, `vbscript:`, etc.).
+6. **`search_web`** — Opens a Google search query in the default browser.
+
+### Automation Permissions UI (`Chat → Actions`)
+- Master **Enable / Disable Desktop Automation** toggle and red **Emergency Stop** button (immediately aborts active searches and cancels all pending confirmations).
+- Per-capability **Allow** and **Confirm** toggles for all 6 actions.
+- **Pending Confirmations** review queue (both inline in Chat bubbles and in the `Actions` tab) with **Approve & Run** / **Cancel**.
+- **Approved Directories** manager (`+ Add Folder`) and **Recognized / Custom Applications** manager (`+ Add App`, filter, and quick launch).
+- Persistent **Action Log** showing every executed, pending, denied, cancelled, and failed action with timestamps and a **Clear Log** control.
 
 ---
 
@@ -121,4 +142,4 @@ Aira uses its **free built-in Local AI (`llama.cpp`)** by default. Inside **Chat
 - **Local-only networking by default**: `aira-backend.exe` binds to `127.0.0.1:8765`; `llama-server.exe` binds to `127.0.0.1:8766`.
 - **Transparent external connections**: The only outbound connection during setup is the permission-gated model download from `huggingface.co` (exact URL shown before downloading).
 - **User-approved SQLite memory**: Aira never silently saves every message; sensitive credentials (passwords, API keys, JWT/GitHub tokens, private keys, payment numbers) are blocked automatically.
-- **No arbitrary shell execution**: The AI has zero access to OS shell execution.
+- **No arbitrary shell execution**: The AI never runs PowerShell, CMD, or arbitrary commands; desktop actions are strictly limited to Electron's 6 allowlisted, permission-checked handlers (`shell: false`).

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from .schemas import EmotionalStateModel, MemoryRecord, PersonalityConfig
+from .tools import TOOL_SYSTEM_INSTRUCTIONS
 
 
 def build_system_prompt(
@@ -46,7 +47,9 @@ def build_system_prompt(
         "- Never sound like a generic customer-service bot or overly submissive assistant.",
         "- Be genuinely helpful with programming, technology, science, study topics, and casual chat.",
         "- Never claim genuine human consciousness, real biological feelings, or physical existence; your moods are simulated companion states.",
-        "- Never invent computer actions you did not execute (desktop automation comes in a later phase).",
+        "- Never invent or pretend you executed unsupported computer actions or shell commands; use only the safe structured desktop actions below when requested.",
+        "",
+        TOOL_SYSTEM_INSTRUCTIONS,
         "",
         "Current simulated mood:",
         f"- Emotion: {emotional_state.current_emotion} (intensity {emotional_state.intensity:.2f}, valence {emotional_state.mood_valence:+.2f})",

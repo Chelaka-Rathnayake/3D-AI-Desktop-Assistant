@@ -2,26 +2,33 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   AiAppSettings,
   AiEmotionName,
+  AutomationExecutionResult,
+  AutomationOverview,
+  AutomationPermissionsPatch,
+  AutomationToolRequest,
   BackendHealth,
   ChatMessage,
   ConversationSummary,
   CredentialStatusMap,
   EmotionalState,
+  FileSearchHit,
   MemoryCategory,
   MemoryRecord,
   MemorySuggestion,
   ModelDownloadProgress,
+  ProposedToolAction,
   ProviderKind,
   ProviderSettings,
   RuntimeConfig,
   RuntimeOverview,
   RuntimeTestResult,
 } from '../types/ai';
+import { AutomationTab } from './AutomationTab';
 import { ModelsSetupTab } from './ModelsSetupTab';
 import { ProviderHubTab } from './ProviderHubTab';
 import '../styles/chat.css';
 
-type ActiveTab = 'chat' | 'providers' | 'models' | 'memory' | 'settings';
+type ActiveTab = 'chat' | 'actions' | 'providers' | 'models' | 'memory' | 'settings';
 
 const DEFAULT_SETTINGS: AiAppSettings = {
   provider: {
@@ -77,6 +84,7 @@ export const ChatApp: React.FC = () => {
   const [chatErrorFallbackLocal, setChatErrorFallbackLocal] = useState<boolean>(false);
   const [memorySuggestion, setMemorySuggestion] = useState<MemorySuggestion | null>(null);
   const [credentialStatus, setCredentialStatus] = useState<CredentialStatusMap | null>(null);
+  const [automationOverview, setAutomationOverview] = useState<AutomationOverview | null>(null);
 
   // Memory management state
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
@@ -184,8 +192,19 @@ export const ChatApp: React.FC = () => {
     }
   }, []);
 
+  const loadAutomationOverview = useCallback(async (refreshApps: boolean = false) => {
+    if (!window.companionAPI?.automationGetOverview) return;
+    try {
+      const overview = await window.companionAPI.automationGetOverview(refreshApps);
+      setAutomationOverview(overview);
+    } catch {
+      // ignore outside Electron
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
     await loadCredentialStatus();
+    await loadAutomationOverview(false);
     await loadRuntimeOverview();
     await refreshHealth();
     await loadSettings();
@@ -194,7 +213,16 @@ export const ChatApp: React.FC = () => {
     if (list && list.length > 0) {
       await openConversation(list[0].id);
     }
-  }, [loadCredentialStatus, loadRuntimeOverview, refreshHealth, loadSettings, loadMemories, loadConversations, openConversation]);
+  }, [
+    loadCredentialStatus,
+    loadAutomationOverview,
+    loadRuntimeOverview,
+    refreshHealth,
+    loadSettings,
+    loadMemories,
+    loadConversations,
+    openConversation,
+  ]);
 
   useEffect(() => {
     document.title = 'Aira — Chat & AI Brain';
@@ -251,6 +279,7 @@ export const ChatApp: React.FC = () => {
         const replyEmotion = (event.payload.emotion as AiEmotionName | undefined) ?? 'neutral';
         const nextEmotionState = event.payload.emotional_state as EmotionalState | undefined;
         const suggestion = event.payload.memory_suggestion as MemorySuggestion | null | undefined;
+        const proposedAction = event.payload.proposed_action as ProposedToolAction | null | undefined;
         const convId = String(event.payload.conversation_id ?? '');
 
         setMessages((prev) =>
@@ -274,6 +303,20 @@ export const ChatApp: React.FC = () => {
           setMemorySuggestion(suggestion);
         }
 
+        if (proposedAction && window.companionAPI?.automationExecute) {
+          const targetMsgId = event.streamId;
+          void window.companionAPI
+            .automationExecute({ request: proposedAction, source: 'chat' })
+            .then((actionRes) => {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === targetMsgId ? { ...msg, actionResult: actionRes } : msg,
+                ),
+              );
+              void loadAutomationOverview(false);
+            });
+        }
+
         activeStreamIdRef.current = null;
         setIsStreaming(false);
         void loadConversations();
@@ -288,7 +331,7 @@ export const ChatApp: React.FC = () => {
         setIsStreaming(false);
       }
     });
-  }, [loadConversations]);
+  }, [loadAutomationOverview, loadConversations]);
 
   const handleSendMessage = useCallback(() => {
     const text = inputText.trim();
@@ -583,6 +626,147 @@ export const ChatApp: React.FC = () => {
     [refreshHealth],
   );
 
+  // --- Phase 5: Safe Windows Desktop Automation handlers ---
+  const handleUpdateAutomationPermissions = useCallback(
+    async (patch: AutomationPermissionsPatch) => {
+      if (!window.companionAPI?.automationUpdatePermissions) return;
+      await window.companionAPI.automationUpdatePermissions(patch);
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleExecuteAutomationAction = useCallback(
+    async (request: AutomationToolRequest): Promise<AutomationExecutionResult | null> => {
+      if (!window.companionAPI?.automationExecute) return null;
+      const res = await window.companionAPI.automationExecute({ request, source: 'ui' });
+      await loadAutomationOverview(false);
+      return res;
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleConfirmPendingAction = useCallback(
+    async (pendingId: string, targetMsgId?: number | string): Promise<AutomationExecutionResult | null> => {
+      if (!window.companionAPI?.automationConfirm) return null;
+      const res = await window.companionAPI.automationConfirm(pendingId);
+      if (targetMsgId !== undefined) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === targetMsgId ? { ...m, actionResult: res } : m)),
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.actionResult?.pendingConfirmation?.id === pendingId
+              ? { ...m, actionResult: res }
+              : m,
+          ),
+        );
+      }
+      await loadAutomationOverview(false);
+      return res;
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleCancelPendingAction = useCallback(
+    async (pendingId: string, targetMsgId?: number | string) => {
+      if (!window.companionAPI?.automationCancel) return;
+      await window.companionAPI.automationCancel(pendingId);
+      setMessages((prev) =>
+        prev.map((m) => {
+          const matches =
+            (targetMsgId !== undefined && m.id === targetMsgId) ||
+            m.actionResult?.pendingConfirmation?.id === pendingId;
+          if (!matches || !m.actionResult) return m;
+          return {
+            ...m,
+            actionResult: {
+              ...m.actionResult,
+              ok: false,
+              status: 'cancelled',
+              detail: 'Action cancelled by user.',
+              pendingConfirmation: undefined,
+            },
+          };
+        }),
+      );
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleStopAllAutomation = useCallback(async () => {
+    if (!window.companionAPI?.automationStopAll) return;
+    await window.companionAPI.automationStopAll();
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.actionResult?.status === 'pending_confirmation'
+          ? {
+              ...m,
+              actionResult: {
+                ...m.actionResult,
+                ok: false,
+                status: 'cancelled',
+                detail: 'Cancelled via Emergency Stop.',
+                pendingConfirmation: undefined,
+              },
+            }
+          : m,
+      ),
+    );
+    await loadAutomationOverview(false);
+  }, [loadAutomationOverview]);
+
+  const handleClearAutomationLog = useCallback(async () => {
+    if (!window.companionAPI?.automationClearLog) return;
+    await window.companionAPI.automationClearLog();
+    await loadAutomationOverview(false);
+  }, [loadAutomationOverview]);
+
+  const handlePickCustomApp = useCallback(async () => {
+    if (!window.companionAPI?.automationPickCustomApp) return;
+    const res = await window.companionAPI.automationPickCustomApp();
+    if (!res.canceled && res.overview) {
+      setAutomationOverview(res.overview);
+    }
+  }, []);
+
+  const handleRemoveCustomApp = useCallback(async (appId: string) => {
+    if (!window.companionAPI?.automationRemoveCustomApp) return;
+    const updated = await window.companionAPI.automationRemoveCustomApp(appId);
+    setAutomationOverview(updated);
+  }, []);
+
+  const handlePickApprovedDir = useCallback(async () => {
+    if (!window.companionAPI?.automationPickApprovedDir) return;
+    const res = await window.companionAPI.automationPickApprovedDir();
+    if (!res.canceled && res.overview) {
+      setAutomationOverview(res.overview);
+    }
+  }, []);
+
+  const handleRemoveApprovedDir = useCallback(async (dirPath: string) => {
+    if (!window.companionAPI?.automationRemoveApprovedDir) return;
+    const updated = await window.companionAPI.automationRemoveApprovedDir(dirPath);
+    setAutomationOverview(updated);
+  }, []);
+
+  const handleOpenSearchHit = useCallback(
+    async (hit: FileSearchHit, msgId: number | string) => {
+      if (!window.companionAPI?.automationExecute) return;
+      const req: AutomationToolRequest = hit.isDirectory
+        ? { action: 'open_folder', arguments: { folder: hit.path } }
+        : { action: 'open_file', arguments: { path: hit.path } };
+      const res = await window.companionAPI.automationExecute({ request: req, source: 'chat' });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, actionResult: res } : m)),
+      );
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
   const providerDisplayName = (p?: ProviderKind): string => {
     switch (p) {
       case 'local_embedded':
@@ -654,7 +838,7 @@ export const ChatApp: React.FC = () => {
         </div>
       </header>
 
-      <nav className="chat-tabs chat-tabs--5" role="tablist">
+      <nav className="chat-tabs chat-tabs--6" role="tablist">
         <button
           type="button"
           role="tab"
@@ -663,6 +847,21 @@ export const ChatApp: React.FC = () => {
           onClick={() => setActiveTab('chat')}
         >
           Chat
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'actions'}
+          className={`chat-tab ${activeTab === 'actions' ? 'chat-tab--active' : ''}`}
+          onClick={() => {
+            setActiveTab('actions');
+            void loadAutomationOverview(false);
+          }}
+        >
+          Actions
+          {automationOverview && automationOverview.pendingConfirmations.length > 0
+            ? ` (${automationOverview.pendingConfirmations.length})`
+            : ''}
         </button>
         <button
           type="button"
@@ -713,7 +912,7 @@ export const ChatApp: React.FC = () => {
             void refreshHealth();
           }}
         >
-          Personality
+          Persona
         </button>
       </nav>
 
@@ -858,6 +1057,85 @@ export const ChatApp: React.FC = () => {
                     {msg.content || (msg.streaming ? 'Thinking...' : '')}
                     {msg.streaming && <span className="stream-cursor" aria-hidden="true" />}
                   </div>
+
+                  {msg.actionResult && (
+                    <div className={`action-card action-card--${msg.actionResult.status}`}>
+                      <div className="action-card__header">
+                        <span className={`action-status action-status--${msg.actionResult.status}`}>
+                          {msg.actionResult.status === 'pending_confirmation'
+                            ? 'Confirm Action'
+                            : msg.actionResult.status}
+                        </span>
+                        <strong>{msg.actionResult.summary}</strong>
+                      </div>
+                      <div className="action-card__detail">{msg.actionResult.detail}</div>
+
+                      {msg.actionResult.status === 'pending_confirmation' &&
+                        msg.actionResult.pendingConfirmation && (
+                          <div className="inline-actions">
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--primary"
+                              onClick={() =>
+                                void handleConfirmPendingAction(
+                                  msg.actionResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Approve &amp; Run
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--danger"
+                              onClick={() =>
+                                void handleCancelPendingAction(
+                                  msg.actionResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+
+                      {msg.actionResult.status === 'denied' && (
+                        <div className="inline-actions">
+                          <button
+                            type="button"
+                            className="chat-btn"
+                            onClick={() => {
+                              setActiveTab('actions');
+                              void loadAutomationOverview(false);
+                            }}
+                          >
+                            Open Automation Permissions
+                          </button>
+                        </div>
+                      )}
+
+                      {msg.actionResult.searchResults &&
+                        msg.actionResult.searchResults.length > 0 && (
+                          <div className="search-hit-list">
+                            {msg.actionResult.searchResults.slice(0, 10).map((hit) => (
+                              <button
+                                key={hit.path}
+                                type="button"
+                                className="search-hit-btn"
+                                onClick={() => void handleOpenSearchHit(hit, msg.id)}
+                                title={`Open ${hit.path}`}
+                              >
+                                <span>
+                                  {hit.isDirectory ? '📁' : '📄'} {hit.name}
+                                </span>
+                                <span className="search-hit-btn__path">{hit.path}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                    </div>
+                  )}
                 </div>
               </article>
             ))}
@@ -954,7 +1232,25 @@ export const ChatApp: React.FC = () => {
         </section>
       )}
 
-      {/* TAB 2: MULTI-PROVIDER AI HUB (BYOK) */}
+      {/* TAB 2: SAFE WINDOWS DESKTOP AUTOMATION PERMISSIONS */}
+      {activeTab === 'actions' && (
+        <AutomationTab
+          overview={automationOverview}
+          onRefresh={loadAutomationOverview}
+          onUpdatePermissions={handleUpdateAutomationPermissions}
+          onExecuteAction={handleExecuteAutomationAction}
+          onConfirmPending={(id) => handleConfirmPendingAction(id)}
+          onCancelPending={(id) => handleCancelPendingAction(id)}
+          onStopAll={handleStopAllAutomation}
+          onClearLog={handleClearAutomationLog}
+          onPickCustomApp={handlePickCustomApp}
+          onRemoveCustomApp={handleRemoveCustomApp}
+          onPickApprovedDir={handlePickApprovedDir}
+          onRemoveApprovedDir={handleRemoveApprovedDir}
+        />
+      )}
+
+      {/* TAB 3: MULTI-PROVIDER AI HUB (BYOK) */}
       {activeTab === 'providers' && (
         <ProviderHubTab
           settings={settings}

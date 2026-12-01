@@ -1,7 +1,21 @@
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 from pydantic import BaseModel, Field
+
+AllowedToolAction = Literal[
+    "open_application",
+    "open_folder",
+    "open_file",
+    "search_files",
+    "open_url",
+    "search_web",
+]
+
+
+class ProposedToolAction(BaseModel):
+    action: AllowedToolAction
+    arguments: dict[str, Any] = Field(default_factory=dict)
 
 EmotionName = Literal[
     "happy",
@@ -139,6 +153,7 @@ class ChatResponse(BaseModel):
     emotional_state: EmotionalStateModel
     memory_suggestion: MemorySuggestion | None = None
     memories_used: int = 0
+    proposed_action: ProposedToolAction | None = None
 
 
 class DesktopReactRequest(BaseModel):

@@ -1,9 +1,25 @@
 # Development Status
 
 ## Current Phase
-- **Phase 3.6 — Multi-Provider AI Hub (Bring Your Own Key)** (Completed & Verified with Mocked Official APIs on branch `ai-brain-and-personality`; Clean-PC Installer Verification & Live Paid API Credentials Verification Pending)
+- **Phase 5 — Safe Windows Desktop Automation** (Completed & Verified on branch `safe-windows-desktop-automation`; Clean-PC Installer Verification & Live Paid API Credentials Verification Pending)
 
-## Verified Checks (Phase 3.6)
+## Verified Checks (Phase 5)
+- `npm run typecheck`: Passed (`0` errors across renderer & Electron TypeScript configs)
+- `npm test`: Passed (**8 Vitest suites, 34/34 unit tests passing** — including `tests/automation.test.ts` covering URL protocol filtering, dynamic Windows app discovery & alias matching, approved-directory containment & traversal blocking, executable extension blocking, sensitive-file forced confirmation, confirmation approval/cancellation, Emergency Stop, permission denial, and persistent action logs)
+- `.\backend\.venv\Scripts\pytest.exe -c backend/pytest.ini -v`: Passed (**15/15 Python tests passing** in `1.91s` — including `backend/tests/test_tools.py` verifying structured `[tool:{...}]` JSON parsing/stripping, rejection of forbidden actions like `run_shell`/`powershell`/`delete_file`, safe deterministic fallback for small local models, and clean SSE streaming without leaking raw tool JSON)
+- Real Windows OS Integration Verification (`verify_windows_automation.cjs` against compiled `dist-electron/automation/automationManager.js`): Passed all 8 live checks:
+  1. Dynamically discovered **67 Windows applications** on this PC (`Calculator`, `Notepad`, `Microsoft Edge`, Start Menu apps, etc.) with zero hardcoded paths
+  2. Actually launched Windows **Notepad** (`C:\WINDOWS\System32\notepad.exe`, `shell: false`), verified live process spawn, and cleaned up cleanly
+  3. Searched a real temporary approved directory and matched `aira-phase5-sample.txt`
+  4. Enforced confirmation on `open_file`, opened the real `.txt` file after approval, and cleaned up cleanly
+  5. Rejected invalid app name (`NonExistentAppXYZ999`) with a clean error message
+  6. Blocked unapproved system file path (`C:\Windows\win.ini`)
+  7. Blocked execution when capability permission was disabled (`status: denied`)
+  8. Cancelled pending confirmation cleanly without launching
+- `npm run build`: Passed cleanly (`dist/` + `dist-electron/` compiled with zero warnings/errors)
+- Electron runtime smoke test (`.\node_modules\.bin\electron.cmd . --smoke-test`): Passed (`[SMOKE_TEST_OK] Aira overlay window loaded cleanly.`, exit code `0`)
+
+### Verified Checks (Phase 3.6 — Preserved)
 - `npm run typecheck`: Passed (`0` errors across renderer & Electron TypeScript configs)
 - `npm test`: Passed (**7 Vitest suites, 29/29 unit tests passing** — including `tests/credentialStore.test.ts` verifying encrypted storage, zero plaintext on disk, fail-closed rejection when `safeStorage` is unavailable, key replacement, and deletion)
 - `.\backend\.venv\Scripts\pytest.exe -c backend/pytest.ini -v`: Passed (**9/9 Python tests passing** in `2.93s` — covering OpenAI, Google Gemini, Anthropic Claude, and Custom OpenAI-compatible adapters with mocked official HTTP/SSE responses, invalid keys, credit/quota/rate-limit/model errors, live model filtering, hot provider switching preserving SQLite memory & Aira's personality system prompt, `can_fallback_to_local` signaling, and zero API key bytes inside SQLite)
@@ -62,13 +78,21 @@ Per Requirement 9, the following checks must be executed on a **clean Windows 10
 - [x] **AI Provider Hub UI** (`src/chat/ProviderHubTab.tsx`) with 5 provider cards, hot provider switching without restart, explicit cost & privacy transparency disclosures, and 1-click fallback to Free Local AI (never silently switching to external services)
 - [x] Automated tests covering all adapters, streaming, errors, provider switching with preserved memory/personality, credential encryption/deletion, and zero SQLite leakage
 
+### Phase 5 — Safe Windows Desktop Automation
+- [x] Dynamic Windows application discovery (`electron/automation/appDiscovery.ts`) scanning System32, standard install folders, Start Menu `.lnk` shortcuts, and user-selected custom apps with alias/fuzzy matching (zero hardcoded developer paths)
+- [x] Safe file & folder controller (`electron/automation/fileActions.ts`) supporting `Downloads`, `Documents`, `Desktop`, approved folders, non-executable default-app file opening, bounded cancellable file search, path-traversal blocking, and sensitive-file detection
+- [x] Safe browser actions (`electron/automation/browserActions.ts`) allowing only `http:`/`https:` URLs and Google searches while blocking `javascript:`, `file:`, `data:`, and other dangerous protocols
+- [x] Central `SafeAutomationManager` (`electron/automation/automationManager.ts`) enforcing master switch, per-capability allow/deny & confirmation policies, pending confirmation queue, Emergency Stop, and persistent action log (`automation-permissions.json` & `automation-action-log.json`)
+- [x] Structured AI tool-calling (`backend/app/tools.py`, `backend/app/schemas.py`, `backend/app/personality.py`, `backend/app/main.py`) with 6-action allowlist, forbidden shell-action stripping, clean SSE streaming without leaking tool JSON, and deterministic fallback for small local models
+- [x] **Automation Permissions UI** (`src/chat/AutomationTab.tsx`) + inline Chat confirmation/result/search-hit cards (`src/chat/ChatApp.tsx`) + VRM expression & speech-bubble reactions
+
 ---
 
 ## Remaining Roadmap
 
 - [ ] Complete clean-Windows (no Python/Ollama/Node.js) installer verification checklist above
 - [ ] **Phase 4 — Voice**: Local Whisper-compatible STT, Piper TTS, voice interruption, and audio-driven VRM lip sync
-- [ ] **Phase 5 — Computer Automation**: Safe allowlisted Windows tools, confirmation prompts, logging, and emergency stop
+- [x] **Phase 5 — Computer Automation**: Safe allowlisted Windows tools, confirmation prompts, logging, and emergency stop
 - [ ] **Phase 6 — Independent Behaviour**: Autonomous idle planner and user-controlled contextual greetings
 - [ ] **Phase 7 — Optimization & Final Release**: Profiling, application icon/branding, and GitHub release
 
