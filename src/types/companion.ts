@@ -6,10 +6,14 @@ import type {
   CompanionAiEvent,
   ConversationDetail,
   ConversationSummary,
+  CredentialProviderId,
+  CredentialStatusMap,
   DesktopReactResponse,
   EmotionalState,
   MemoryRecord,
   ModelDownloadProgress,
+  ProviderHealth,
+  ProviderModelsResponse,
   RuntimeConfig,
   RuntimeOverview,
   RuntimeStatusSnapshot,
@@ -214,6 +218,27 @@ export interface CompanionBridge {
   runtimeTestConversation: () => Promise<RuntimeTestResult>;
   onRuntimeStatus: (callback: (status: RuntimeStatusSnapshot) => void) => () => void;
   onModelDownloadProgress: (callback: (progress: ModelDownloadProgress) => void) => () => void;
+
+  // Phase 3.6: Multi-Provider AI Hub & Secure BYOK Credentials API
+  credentialsGetStatus: () => Promise<CredentialStatusMap>;
+  credentialsSetKey: (payload: {
+    provider: CredentialProviderId;
+    apiKey: string;
+  }) => Promise<{ ok: boolean; status?: CredentialStatusMap; error?: string }>;
+  credentialsDeleteKey: (
+    provider: CredentialProviderId,
+  ) => Promise<{ ok: boolean; status?: CredentialStatusMap; error?: string }>;
+  aiTestProvider: (payload: {
+    provider: string;
+    model?: string;
+    base_url?: string;
+    apiKeyOverride?: string;
+  }) => Promise<BackendApiResult<ProviderHealth>>;
+  aiFetchProviderModels: (payload: {
+    provider: string;
+    model?: string;
+    base_url?: string;
+  }) => Promise<BackendApiResult<ProviderModelsResponse>>;
 }
 
 declare global {

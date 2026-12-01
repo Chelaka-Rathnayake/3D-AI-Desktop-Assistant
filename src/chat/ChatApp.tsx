@@ -5,25 +5,31 @@ import type {
   BackendHealth,
   ChatMessage,
   ConversationSummary,
+  CredentialStatusMap,
   EmotionalState,
   MemoryCategory,
   MemoryRecord,
   MemorySuggestion,
   ModelDownloadProgress,
   ProviderKind,
+  ProviderSettings,
   RuntimeConfig,
   RuntimeOverview,
   RuntimeTestResult,
 } from '../types/ai';
 import { ModelsSetupTab } from './ModelsSetupTab';
+import { ProviderHubTab } from './ProviderHubTab';
 import '../styles/chat.css';
 
-type ActiveTab = 'chat' | 'models' | 'memory' | 'settings';
+type ActiveTab = 'chat' | 'providers' | 'models' | 'memory' | 'settings';
 
 const DEFAULT_SETTINGS: AiAppSettings = {
   provider: {
     provider: 'local_embedded',
     embedded_llama_url: 'http://127.0.0.1:8766/v1',
+    openai_model: 'gpt-4o-mini',
+    gemini_model: 'gemini-2.5-flash',
+    anthropic_model: 'claude-haiku-4-5',
     ollama_base_url: 'http://127.0.0.1:11434',
     ollama_model: 'qwen2.5:1.5b',
     external_base_url: 'http://127.0.0.1:1234/v1',
@@ -68,7 +74,9 @@ export const ChatApp: React.FC = () => {
   const [inputText, setInputText] = useState<string>('');
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const [chatError, setChatError] = useState<string | null>(null);
+  const [chatErrorFallbackLocal, setChatErrorFallbackLocal] = useState<boolean>(false);
   const [memorySuggestion, setMemorySuggestion] = useState<MemorySuggestion | null>(null);
+  const [credentialStatus, setCredentialStatus] = useState<CredentialStatusMap | null>(null);
 
   // Memory management state
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
@@ -166,7 +174,18 @@ export const ChatApp: React.FC = () => {
     }
   }, []);
 
+  const loadCredentialStatus = useCallback(async () => {
+    if (!window.companionAPI?.credentialsGetStatus) return;
+    try {
+      const status = await window.companionAPI.credentialsGetStatus();
+      setCredentialStatus(status);
+    } catch {
+      // ignore outside Electron
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
+    await loadCredentialStatus();
     await loadRuntimeOverview();
     await refreshHealth();
     await loadSettings();
@@ -175,7 +194,7 @@ export const ChatApp: React.FC = () => {
     if (list && list.length > 0) {
       await openConversation(list[0].id);
     }
-  }, [loadRuntimeOverview, refreshHealth, loadSettings, loadMemories, loadConversations, openConversation]);
+  }, [loadCredentialStatus, loadRuntimeOverview, refreshHealth, loadSettings, loadMemories, loadConversations, openConversation]);
 
   useEffect(() => {
     document.title = 'Aira — Chat & AI Brain';
@@ -261,6 +280,7 @@ export const ChatApp: React.FC = () => {
       } else if (event.type === 'error') {
         const detail = String(event.payload.detail ?? 'AI request failed.');
         setChatError(detail);
+        setChatErrorFallbackLocal(Boolean(event.payload.can_fallback_to_local));
         setMessages((prev) =>
           prev.filter((msg) => !(msg.id === event.streamId && !msg.content.trim())),
         );
@@ -275,6 +295,7 @@ export const ChatApp: React.FC = () => {
     if (!text || isStreaming || !window.companionAPI?.aiStartChatStream) return;
 
     setChatError(null);
+    setChatErrorFallbackLocal(false);
     setMemorySuggestion(null);
     setInputText('');
 
@@ -530,6 +551,57 @@ export const ChatApp: React.FC = () => {
     return res;
   }, [loadConversations]);
 
+  const handleSwitchProvider = useCallback(
+    async (provider: ProviderKind, updatedProvider?: ProviderSettings) => {
+      if (!window.companionAPI?.aiUpdateSettings) return;
+      const nextProvider: ProviderSettings = {
+        ...(updatedProvider ?? settings.provider),
+        provider,
+      };
+      const res = await window.companionAPI.aiUpdateSettings({ provider: nextProvider });
+      if (res.ok && res.data) {
+        setSettings(res.data);
+        setSettingsDraft(res.data);
+        setChatError(null);
+        setChatErrorFallbackLocal(false);
+        await refreshHealth();
+      }
+    },
+    [refreshHealth, settings.provider],
+  );
+
+  const handleSaveProviderConfig = useCallback(
+    async (updatedProvider: ProviderSettings) => {
+      if (!window.companionAPI?.aiUpdateSettings) return;
+      const res = await window.companionAPI.aiUpdateSettings({ provider: updatedProvider });
+      if (res.ok && res.data) {
+        setSettings(res.data);
+        setSettingsDraft(res.data);
+        await refreshHealth();
+      }
+    },
+    [refreshHealth],
+  );
+
+  const providerDisplayName = (p?: ProviderKind): string => {
+    switch (p) {
+      case 'local_embedded':
+        return 'Local AI';
+      case 'openai':
+        return 'OpenAI';
+      case 'gemini':
+        return 'Gemini';
+      case 'anthropic':
+        return 'Claude';
+      case 'openai_compatible':
+        return 'Custom AI';
+      case 'ollama':
+        return 'Ollama';
+      default:
+        return 'AI';
+    }
+  };
+
   const providerOk = Boolean(health?.provider_health.ok);
   const needsFirstRunSetup =
     settings.provider.provider === 'local_embedded' &&
@@ -537,15 +609,22 @@ export const ChatApp: React.FC = () => {
     !runtimeOverview.config.activeModelId &&
     !dismissedSetupBanner;
 
+  const isUsingExternalProvider =
+    settings.provider.provider !== 'local_embedded' &&
+    settings.provider.provider !== 'ollama';
+
   const statusBadgeText = backendOffline
     ? 'AI Backend Starting / Offline'
     : providerOk
-      ? health?.provider_health.provider === 'local_embedded'
-        ? `Built-in AI · ${runtimeOverview?.status.llamaModelName ?? health.provider_health.model}`
-        : `${health?.provider_health.provider === 'ollama' ? 'Ollama' : 'External'} · ${health?.provider_health.model}`
-      : runtimeOverview?.status.llamaStatus === 'starting'
+      ? `${providerDisplayName(health?.provider_health.provider)} · ${
+          health?.provider_health.provider === 'local_embedded'
+            ? runtimeOverview?.status.llamaModelName ?? health.provider_health.model
+            : health?.provider_health.model
+        }`
+      : runtimeOverview?.status.llamaStatus === 'starting' &&
+          settings.provider.provider === 'local_embedded'
         ? 'Loading Local Model...'
-        : 'AI Model Not Ready';
+        : `${providerDisplayName(settings.provider.provider)} Not Ready`;
 
   return (
     <div className="chat-shell">
@@ -575,7 +654,7 @@ export const ChatApp: React.FC = () => {
         </div>
       </header>
 
-      <nav className="chat-tabs chat-tabs--4" role="tablist">
+      <nav className="chat-tabs chat-tabs--5" role="tablist">
         <button
           type="button"
           role="tab"
@@ -588,6 +667,20 @@ export const ChatApp: React.FC = () => {
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === 'providers'}
+          className={`chat-tab ${activeTab === 'providers' ? 'chat-tab--active' : ''}`}
+          onClick={() => {
+            setActiveTab('providers');
+            void loadCredentialStatus();
+            void loadSettings();
+            void loadRuntimeOverview();
+          }}
+        >
+          Providers
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === 'models'}
           className={`chat-tab ${activeTab === 'models' ? 'chat-tab--active' : ''}`}
           onClick={() => {
@@ -595,7 +688,7 @@ export const ChatApp: React.FC = () => {
             void loadRuntimeOverview();
           }}
         >
-          Models &amp; Setup
+          Local AI
         </button>
         <button
           type="button"
@@ -628,8 +721,8 @@ export const ChatApp: React.FC = () => {
       {needsFirstRunSetup && activeTab === 'chat' && (
         <div className="chat-banner chat-banner--setup">
           <div>
-            <strong>Complete Quick In-App AI Setup:</strong> Download a lightweight Apache-2.0
-            local model directly inside Aira—no Ollama, Python, or terminal required.
+            <strong>Choose Aira&apos;s Brain:</strong> Download a free offline Apache-2.0 local
+            model or connect your own OpenAI / Gemini / Claude API key in Providers.
           </div>
           <div className="inline-actions" style={{ marginTop: 6 }}>
             <button
@@ -637,14 +730,21 @@ export const ChatApp: React.FC = () => {
               className="chat-btn chat-btn--primary"
               onClick={() => setActiveTab('models')}
             >
-              Open AI Setup
+              Set Up Free Local AI
+            </button>
+            <button
+              type="button"
+              className="chat-btn"
+              onClick={() => setActiveTab('providers')}
+            >
+              Open Provider Hub
             </button>
             <button
               type="button"
               className="chat-btn"
               onClick={() => setDismissedSetupBanner(true)}
             >
-              Skip for Now
+              Skip
             </button>
           </div>
         </div>
@@ -653,8 +753,26 @@ export const ChatApp: React.FC = () => {
       {/* Offline / Provider Banner */}
       {!needsFirstRunSetup && (backendOffline || (health && !health.provider_health.ok)) && (
         <div className={`chat-banner ${backendOffline ? 'chat-banner--error' : 'chat-banner--warn'}`}>
-          <strong>{backendOffline ? 'Local AI Backend Offline:' : 'Model Not Ready:'}</strong>{' '}
+          <strong>{backendOffline ? 'Local AI Backend Offline:' : 'Provider Not Ready:'}</strong>{' '}
           {backendOffline ? statusError : health?.provider_health.detail}
+          {!backendOffline && isUsingExternalProvider && (
+            <div className="inline-actions" style={{ marginTop: 6 }}>
+              <button
+                type="button"
+                className="chat-btn chat-btn--primary"
+                onClick={() => void handleSwitchProvider('local_embedded')}
+              >
+                Switch Back to Free Local AI
+              </button>
+              <button
+                type="button"
+                className="chat-btn"
+                onClick={() => setActiveTab('providers')}
+              >
+                Open Provider Hub
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -771,7 +889,29 @@ export const ChatApp: React.FC = () => {
             </div>
           )}
 
-          {chatError && <div className="chat-inline-error">{chatError}</div>}
+          {chatError && (
+            <div className="chat-inline-error">
+              <div>{chatError}</div>
+              {chatErrorFallbackLocal && (
+                <div className="inline-actions" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="chat-btn chat-btn--primary"
+                    onClick={() => void handleSwitchProvider('local_embedded')}
+                  >
+                    Switch Back to Free Local AI
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-btn"
+                    onClick={() => setActiveTab('providers')}
+                  >
+                    Configure Providers
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="composer">
             <textarea
@@ -814,7 +954,21 @@ export const ChatApp: React.FC = () => {
         </section>
       )}
 
-      {/* TAB 2: BUILT-IN AI MODELS & SETUP */}
+      {/* TAB 2: MULTI-PROVIDER AI HUB (BYOK) */}
+      {activeTab === 'providers' && (
+        <ProviderHubTab
+          settings={settings}
+          credentialStatus={credentialStatus}
+          runtimeOverview={runtimeOverview}
+          backendOffline={backendOffline}
+          onSwitchProvider={handleSwitchProvider}
+          onSaveProviderConfig={handleSaveProviderConfig}
+          onOpenLocalModels={() => setActiveTab('models')}
+          onCredentialsChanged={setCredentialStatus}
+        />
+      )}
+
+      {/* TAB 3: BUILT-IN AI MODELS & SETUP */}
       {activeTab === 'models' && (
         <ModelsSetupTab
           overview={runtimeOverview}

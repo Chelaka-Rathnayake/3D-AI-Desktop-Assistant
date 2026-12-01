@@ -3,8 +3,9 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import AsyncIterator, Callable
+import inspect
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -40,10 +41,15 @@ from .schemas import (
     MemoryRecord,
     MemorySettingsPatch,
     MemorySuggestion,
+    ProviderHealth,
+    ProviderKind,
+    ProviderModelsResponse,
     ProviderSettings,
+    ProviderTestRequest,
 )
 
-ProviderFactory = Callable[[ProviderSettings, float], LLMProvider]
+ProviderFactory = Callable[..., LLMProvider]
+_EXTERNAL_PROVIDERS: set[str] = {"openai", "gemini", "anthropic", "openai_compatible"}
 _PREFIX_TAG_PARTIAL_RE = re.compile(r"^\s*\[emotion:[a-zA-Z]*$")
 _PREFIX_TAG_COMPLETE_RE = re.compile(r"^\s*\[emotion:\s*([a-zA-Z]+)\s*\]\s*", re.IGNORECASE)
 
@@ -172,17 +178,83 @@ def create_app(
             memories_used=memories_used,
         )
 
+    def _instantiate_provider(
+        settings: ProviderSettings,
+        timeout_sec: float,
+        api_key: str | None = None,
+        provider_override: ProviderKind | None = None,
+        model_override: str | None = None,
+        base_url_override: str | None = None,
+    ) -> LLMProvider:
+        # Support both full registry signature and simple 2-arg mock factories in unit tests
+        sig = inspect.signature(make_provider)
+        if len(sig.parameters) <= 2:
+            return make_provider(settings, timeout_sec)
+        return make_provider(
+            settings,
+            timeout_sec=timeout_sec,
+            api_key=api_key,
+            provider_override=provider_override,
+            model_override=model_override,
+            base_url_override=base_url_override,
+        )
+
     # --- Health & Provider Status ---
     @app.get("/api/health", response_model=HealthResponse)
-    async def get_health() -> HealthResponse:
+    async def get_health(
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> HealthResponse:
         settings = db.get_settings()
-        provider = make_provider(settings.provider, cfg.request_timeout_sec)
+        provider = _instantiate_provider(
+            settings.provider,
+            cfg.request_timeout_sec,
+            api_key=x_aira_provider_key,
+        )
         provider_health = await provider.check_health()
         return HealthResponse(
             status="ok",
             provider_health=provider_health,
             emotional_state=db.get_emotional_state(),
             memory_enabled=settings.memory_enabled,
+        )
+
+    @app.post("/api/providers/test", response_model=ProviderHealth)
+    async def test_provider_connection(
+        req: ProviderTestRequest,
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> ProviderHealth:
+        settings = db.get_settings()
+        provider = _instantiate_provider(
+            settings.provider,
+            12.0,
+            api_key=x_aira_provider_key,
+            provider_override=req.provider,
+            model_override=req.model,
+            base_url_override=req.base_url,
+        )
+        return await provider.test_connection()
+
+    @app.post("/api/providers/models", response_model=ProviderModelsResponse)
+    async def fetch_provider_models(
+        req: ProviderTestRequest,
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> ProviderModelsResponse:
+        settings = db.get_settings()
+        provider = _instantiate_provider(
+            settings.provider,
+            12.0,
+            api_key=x_aira_provider_key,
+            provider_override=req.provider,
+            model_override=req.model,
+            base_url_override=req.base_url,
+        )
+        health = await provider.check_health()
+        return ProviderModelsResponse(
+            provider=req.provider,
+            ok=len(health.available_models) > 0,
+            models=health.available_models,
+            detail=health.detail,
+            error_code=None if health.available_models else health.error_code,
         )
 
     # --- Settings & Personality ---
@@ -273,7 +345,10 @@ def create_app(
 
     # --- Chat (Non-Streaming & SSE Streaming) ---
     @app.post("/api/chat", response_model=ChatResponse)
-    async def chat_once(req: ChatRequest) -> ChatResponse:
+    async def chat_once(
+        req: ChatRequest,
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> ChatResponse:
         user_text = req.message.strip()
         if not user_text:
             raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -282,7 +357,11 @@ def create_app(
         db.add_message(conv_id, "user", user_text)
 
         llm_messages, memories_used, settings, _ = _build_llm_messages(conv_id, user_text)
-        provider = make_provider(settings.provider, cfg.request_timeout_sec)
+        provider = _instantiate_provider(
+            settings.provider,
+            cfg.request_timeout_sec,
+            api_key=x_aira_provider_key,
+        )
 
         try:
             raw_reply = await provider.generate(
@@ -290,7 +369,14 @@ def create_app(
                 temperature=settings.provider.temperature,
             )
         except LLMProviderError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=exc.status_code if exc.status_code in (401, 402, 404, 429, 502, 503, 504) else 503,
+                detail=str(exc),
+                headers={
+                    "X-Aira-Error-Code": exc.error_code,
+                    "X-Aira-Fallback-Local": "true" if settings.provider.provider in _EXTERNAL_PROVIDERS else "false",
+                },
+            ) from exc
 
         return _finalize_reply(
             conversation_id=conv_id,
@@ -301,7 +387,10 @@ def create_app(
         )
 
     @app.post("/api/chat/stream")
-    async def chat_stream(req: ChatRequest) -> StreamingResponse:
+    async def chat_stream(
+        req: ChatRequest,
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> StreamingResponse:
         user_text = req.message.strip()
         if not user_text:
             raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -310,7 +399,12 @@ def create_app(
         db.add_message(conv_id, "user", user_text)
 
         llm_messages, memories_used, settings, _ = _build_llm_messages(conv_id, user_text)
-        provider = make_provider(settings.provider, cfg.request_timeout_sec)
+        provider = _instantiate_provider(
+            settings.provider,
+            cfg.request_timeout_sec,
+            api_key=x_aira_provider_key,
+        )
+        can_fallback_local = settings.provider.provider in _EXTERNAL_PROVIDERS
 
         def _sse(event: str, payload: dict[str, object]) -> str:
             return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -363,9 +457,23 @@ def create_app(
                 )
                 yield _sse("done", result.model_dump())
             except LLMProviderError as exc:
-                yield _sse("error", {"detail": str(exc)})
+                yield _sse(
+                    "error",
+                    {
+                        "detail": str(exc),
+                        "error_code": exc.error_code,
+                        "can_fallback_to_local": can_fallback_local,
+                    },
+                )
             except Exception as exc:
-                yield _sse("error", {"detail": f"Unexpected streaming error: {exc}"})
+                yield _sse(
+                    "error",
+                    {
+                        "detail": f"Unexpected streaming error: {type(exc).__name__}",
+                        "error_code": "unknown",
+                        "can_fallback_to_local": can_fallback_local,
+                    },
+                )
 
         return StreamingResponse(
             event_generator(),
@@ -378,10 +486,17 @@ def create_app(
 
     # --- Lightweight Desktop Click Reaction ---
     @app.post("/api/react", response_model=DesktopReactResponse)
-    async def desktop_react(req: DesktopReactRequest) -> DesktopReactResponse:
+    async def desktop_react(
+        req: DesktopReactRequest,
+        x_aira_provider_key: str | None = Header(default=None, alias="X-Aira-Provider-Key"),
+    ) -> DesktopReactResponse:
         settings = db.get_settings()
         prev_emotion = db.get_emotional_state()
-        provider = make_provider(settings.provider, 10.0)
+        provider = _instantiate_provider(
+            settings.provider,
+            10.0,
+            api_key=x_aira_provider_key,
+        )
 
         trigger_prompt = {
             "click": "The user just clicked on you on their desktop. Reply with ONE short witty sentence (under 18 words).",

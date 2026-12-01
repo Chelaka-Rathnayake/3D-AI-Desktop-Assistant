@@ -15,7 +15,14 @@ EmotionName = Literal[
 ]
 
 MemoryCategory = Literal["preference", "fact", "project", "summary"]
-ProviderKind = Literal["local_embedded", "ollama", "openai_compatible"]
+ProviderKind = Literal[
+    "local_embedded",
+    "openai",
+    "gemini",
+    "anthropic",
+    "openai_compatible",
+    "ollama",
+]
 
 
 class PersonalityConfig(BaseModel):
@@ -31,6 +38,9 @@ class PersonalityConfig(BaseModel):
 class ProviderSettings(BaseModel):
     provider: ProviderKind = "local_embedded"
     embedded_llama_url: str = Field(default="http://127.0.0.1:8766/v1", min_length=1, max_length=300)
+    openai_model: str = Field(default="gpt-4o-mini", min_length=1, max_length=120)
+    gemini_model: str = Field(default="gemini-2.5-flash", min_length=1, max_length=120)
+    anthropic_model: str = Field(default="claude-haiku-4-5", min_length=1, max_length=120)
     ollama_base_url: str = Field(default="http://127.0.0.1:11434", min_length=1, max_length=300)
     ollama_model: str = Field(default="qwen2.5:1.5b", min_length=1, max_length=120)
     external_base_url: str = Field(default="http://127.0.0.1:1234/v1", min_length=1, max_length=300)
@@ -150,6 +160,21 @@ class ProviderHealth(BaseModel):
     model: str
     detail: str
     available_models: list[str] = Field(default_factory=list)
+    error_code: str | None = None
+
+
+class ProviderTestRequest(BaseModel):
+    provider: ProviderKind
+    model: str | None = Field(default=None, max_length=120)
+    base_url: str | None = Field(default=None, max_length=300)
+
+
+class ProviderModelsResponse(BaseModel):
+    provider: ProviderKind
+    ok: bool
+    models: list[str] = Field(default_factory=list)
+    detail: str = ""
+    error_code: str | None = None
 
 
 class HealthResponse(BaseModel):

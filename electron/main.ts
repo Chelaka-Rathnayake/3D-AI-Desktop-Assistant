@@ -6,6 +6,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  safeStorage,
   screen,
   Tray,
 } from 'electron';
@@ -31,6 +32,11 @@ import {
 } from './characterStore';
 import { createOrFocusChatWindow } from './chatWindow';
 import { AppConfig, loadAppConfig } from './config';
+import {
+  type CredentialProviderId,
+  isCredentialProviderId,
+  SecureCredentialStore,
+} from './credentialStore';
 import { detectHardware, recommendModelForHardware } from './hardware';
 import { MODEL_CATALOG } from './modelCatalog';
 import {
@@ -61,6 +67,8 @@ let tray: Tray | null = null;
 let config: AppConfig = loadAppConfig();
 let aiClient: LocalAiBackendClient = new LocalAiBackendClient(config.backend.url);
 let runtimeManager: EmbeddedRuntimeManager | null = null;
+let credentialStore: SecureCredentialStore | null = null;
+let cachedActiveProvider: string = 'local_embedded';
 let activeStreamAbort: AbortController | null = null;
 let activeDownloadAbort: AbortController | null = null;
 let smokeTempDataDir: string | null = null;
@@ -308,6 +316,36 @@ function broadcastRuntimeStatus(status: RuntimeStatusSnapshot): void {
 
 function getRuntimeUserDataDir(): string {
   return path.join(app.getPath('userData'), 'aira-runtime');
+}
+
+function buildProviderKeyHeaders(
+  provider: string,
+  apiKeyOverride?: string,
+): Record<string, string> | undefined {
+  if (apiKeyOverride && apiKeyOverride.trim()) {
+    return { 'X-Aira-Provider-Key': apiKeyOverride.trim() };
+  }
+  if (!credentialStore || !isCredentialProviderId(provider)) {
+    return undefined;
+  }
+  const decrypted = credentialStore.getDecryptedKey(provider);
+  if (!decrypted) {
+    return undefined;
+  }
+  return { 'X-Aira-Provider-Key': decrypted };
+}
+
+async function resolveActiveProviderId(): Promise<string> {
+  const res = await aiClient.requestJson<{ provider?: { provider?: string } }>(
+    'GET',
+    '/api/settings',
+    undefined,
+    4000,
+  );
+  if (res.ok && res.data?.provider?.provider) {
+    cachedActiveProvider = res.data.provider.provider;
+  }
+  return cachedActiveProvider;
 }
 
 function applyLaunchAtStartupSetting(enabled: boolean): void {
@@ -575,10 +613,108 @@ function registerIpcHandlers(): void {
     openChatWindow();
   });
 
-  ipcMain.handle('ai:health', () => aiClient.requestJson('GET', '/api/health', undefined, 5000));
-  ipcMain.handle('ai:get-settings', () => aiClient.requestJson('GET', '/api/settings'));
-  ipcMain.handle('ai:update-settings', (_event, patch: unknown) =>
-    aiClient.requestJson('PATCH', '/api/settings', patch),
+  ipcMain.handle('ai:health', async () => {
+    const activeProvider = await resolveActiveProviderId();
+    return aiClient.requestJson(
+      'GET',
+      '/api/health',
+      undefined,
+      8000,
+      buildProviderKeyHeaders(activeProvider),
+    );
+  });
+  ipcMain.handle('ai:get-settings', async () => {
+    const res = await aiClient.requestJson<{ provider?: { provider?: string } }>('GET', '/api/settings');
+    if (res.ok && res.data?.provider?.provider) {
+      cachedActiveProvider = res.data.provider.provider;
+    }
+    return res;
+  });
+  ipcMain.handle('ai:update-settings', async (_event, patch: unknown) => {
+    const res = await aiClient.requestJson<{ provider?: { provider?: string } }>('PATCH', '/api/settings', patch);
+    if (res.ok && res.data?.provider?.provider) {
+      cachedActiveProvider = res.data.provider.provider;
+    }
+    return res;
+  });
+
+  // --- Phase 3.6: Secure BYOK Credential & Provider Test/Models IPC ---
+  ipcMain.handle('credentials:get-status', () => {
+    if (!credentialStore) {
+      return {
+        encryptionAvailable: false,
+        stored: { openai: false, gemini: false, anthropic: false, openai_compatible: false },
+      };
+    }
+    return credentialStore.getStatus();
+  });
+
+  ipcMain.handle(
+    'credentials:set-key',
+    (_event, payload: { provider: CredentialProviderId; apiKey: string }) => {
+      if (!credentialStore) {
+        return { ok: false, error: 'Credential store not initialized.' };
+      }
+      if (!payload || !isCredentialProviderId(payload.provider)) {
+        return { ok: false, error: 'Unsupported credential provider.' };
+      }
+      try {
+        const status = credentialStore.setKey(payload.provider, String(payload.apiKey ?? ''));
+        return { ok: true, status };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : 'Failed to store credential securely.',
+        };
+      }
+    },
+  );
+
+  ipcMain.handle('credentials:delete-key', (_event, provider: CredentialProviderId) => {
+    if (!credentialStore || !isCredentialProviderId(provider)) {
+      return { ok: false, error: 'Unsupported credential provider.' };
+    }
+    const status = credentialStore.deleteKey(provider);
+    return { ok: true, status };
+  });
+
+  ipcMain.handle(
+    'ai:test-provider',
+    (
+      _event,
+      payload: { provider: string; model?: string; base_url?: string; apiKeyOverride?: string },
+    ) => {
+      const headers = buildProviderKeyHeaders(payload.provider, payload.apiKeyOverride);
+      return aiClient.requestJson(
+        'POST',
+        '/api/providers/test',
+        {
+          provider: payload.provider,
+          model: payload.model,
+          base_url: payload.base_url,
+        },
+        12000,
+        headers,
+      );
+    },
+  );
+
+  ipcMain.handle(
+    'ai:fetch-provider-models',
+    (_event, payload: { provider: string; model?: string; base_url?: string }) => {
+      const headers = buildProviderKeyHeaders(payload.provider);
+      return aiClient.requestJson(
+        'POST',
+        '/api/providers/models',
+        {
+          provider: payload.provider,
+          model: payload.model,
+          base_url: payload.base_url,
+        },
+        12000,
+        headers,
+      );
+    },
   );
   ipcMain.handle('ai:get-emotion', () => aiClient.requestJson('GET', '/api/emotion'));
 
@@ -622,13 +758,16 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle(
     'ai:desktop-react',
-    (
+    async (
       _event,
       payload: {
         trigger: 'click' | 'rapid_poke' | 'greeting' | 'return_from_hide';
         click_count?: number;
       },
-    ) => aiClient.requestJson('POST', '/api/react', payload, 6500),
+    ) => {
+      const headers = buildProviderKeyHeaders(cachedActiveProvider);
+      return aiClient.requestJson('POST', '/api/react', payload, 6500, headers);
+    },
   );
 
   ipcMain.on('ai:cancel-stream', () => {
@@ -670,8 +809,11 @@ function registerIpcHandlers(): void {
         }
       };
 
-      void aiClient
-        .streamChat(
+      void (async () => {
+        const activeProvider = await resolveActiveProviderId();
+        const headers = buildProviderKeyHeaders(activeProvider);
+
+        await aiClient.streamChat(
           {
             conversation_id: payload.conversation_id ?? null,
             message: String(payload.message ?? ''),
@@ -697,18 +839,23 @@ function registerIpcHandlers(): void {
                 companionExpression: String(doneData.companion_expression ?? 'neutral'),
               });
             },
-            onError: (detail) => {
-              sendStreamEvent('error', { detail });
+            onError: (errData) => {
+              sendStreamEvent('error', {
+                detail: errData.detail,
+                error_code: errData.error_code,
+                can_fallback_to_local: Boolean(errData.can_fallback_to_local),
+              });
               sendCompanionAiEvent({ type: 'idle' });
             },
           },
           abortController.signal,
-        )
-        .finally(() => {
-          if (activeStreamAbort === abortController) {
-            activeStreamAbort = null;
-          }
-        });
+          headers,
+        );
+      })().finally(() => {
+        if (activeStreamAbort === abortController) {
+          activeStreamAbort = null;
+        }
+      });
     },
   );
   // --- Self-Contained AI Runtime & Model Manager IPC ---
@@ -880,6 +1027,8 @@ app.whenReady().then(() => {
 
   const projectRoot = path.resolve(__dirname, '..');
   const runtimeUserDataDir = getRuntimeUserDataDir();
+
+  credentialStore = new SecureCredentialStore(runtimeUserDataDir, safeStorage);
 
   runtimeManager = new EmbeddedRuntimeManager({
     isPackaged: app.isPackaged,

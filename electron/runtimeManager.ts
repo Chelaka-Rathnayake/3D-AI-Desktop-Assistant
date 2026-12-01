@@ -220,8 +220,10 @@ export class EmbeddedRuntimeManager {
       return true;
     }
 
-    const bundledExe = this.resolveBundledBackendExePath();
-    const devPython = !bundledExe ? this.resolveDevPythonBackend() : null;
+    // In development mode, prefer live backend/.venv Python so backend edits take effect immediately.
+    // In packaged builds, always run the bundled standalone aira-backend.exe.
+    const devPython = !this.opts.isPackaged ? this.resolveDevPythonBackend() : null;
+    const bundledExe = !devPython ? this.resolveBundledBackendExePath() : null;
 
     if (!bundledExe && !devPython) {
       this.emitStatus({

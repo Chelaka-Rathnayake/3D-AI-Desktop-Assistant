@@ -9,7 +9,24 @@ export type AiEmotionName =
   | 'thinking';
 
 export type MemoryCategory = 'preference' | 'fact' | 'project' | 'summary';
-export type ProviderKind = 'local_embedded' | 'ollama' | 'openai_compatible';
+export type ProviderKind =
+  | 'local_embedded'
+  | 'openai'
+  | 'gemini'
+  | 'anthropic'
+  | 'openai_compatible'
+  | 'ollama';
+
+export type CredentialProviderId =
+  | 'openai'
+  | 'gemini'
+  | 'anthropic'
+  | 'openai_compatible';
+
+export interface CredentialStatusMap {
+  encryptionAvailable: boolean;
+  stored: Record<CredentialProviderId, boolean>;
+}
 
 export interface PersonalityConfig {
   name: string;
@@ -24,6 +41,9 @@ export interface PersonalityConfig {
 export interface ProviderSettings {
   provider: ProviderKind;
   embedded_llama_url: string;
+  openai_model: string;
+  gemini_model: string;
+  anthropic_model: string;
   ollama_base_url: string;
   ollama_model: string;
   external_base_url: string;
@@ -183,6 +203,15 @@ export interface ProviderHealth {
   model: string;
   detail: string;
   available_models: string[];
+  error_code?: string | null;
+}
+
+export interface ProviderModelsResponse {
+  provider: ProviderKind;
+  ok: boolean;
+  models: string[];
+  detail: string;
+  error_code?: string | null;
 }
 
 export interface BackendHealth {
