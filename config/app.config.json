@@ -1,0 +1,22 @@
+{
+  "appName": "Aira",
+  "appSubtitle": "Desktop Companion",
+  "window": {
+    "width": 280,
+    "height": 370,
+    "alwaysOnTop": true,
+    "edgeMarginPx": 8
+  },
+  "movement": {
+    "walkSpeedPxPerSec": 72,
+    "tickIntervalMs": 33,
+    "defaultAutonomousWalk": false
+  },
+  "shortcuts": {
+    "toggleVisibility": "CommandOrControl+Shift+H"
+  },
+  "performance": {
+    "targetFps": 30,
+    "reducedMotionDefault": false
+  }
+}
