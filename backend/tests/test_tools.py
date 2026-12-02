@@ -77,7 +77,7 @@ def test_reject_disallowed_shell_or_destructive_actions() -> None:
 def test_deterministic_fallback_handles_explicit_commands_and_ignores_questions() -> None:
     a1 = detect_explicit_tool_intent("Aira, open VS Code.")
     assert a1 is not None and a1.action == "open_application"
-    assert a1.arguments["application"] == "VS Code"
+    assert a1.arguments["application"] == "Visual Studio Code"
 
     a2 = detect_explicit_tool_intent("open my downloads folder")
     assert a2 is not None and a2.action == "open_folder"

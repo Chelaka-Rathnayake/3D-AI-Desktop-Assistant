@@ -1027,3 +1027,106 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+/* --- Intelligence 2.0: Provider Diagnostics & Multi-Step Plan Cards --- */
+.msg-diag {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: var(--chat-muted);
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.12);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  max-width: 195px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.plan-steps-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.plan-step-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 7px;
+  background: rgba(18, 25, 49, 0.7);
+  border: 1px solid var(--chat-border);
+}
+
+.plan-step-row__top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.plan-step-num {
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--chat-accent);
+}
+
+.handoff-note {
+  margin-top: 4px;
+  font-size: 11px;
+  color: #fde68a;
+  line-height: 1.4;
+}
+
+/* --- Phase 6: Context Awareness Settings UI --- */
+.chat-tabs--7 {
+  grid-template-columns: repeat(7, 1fr);
+}
+
+.chat-tabs--7 .chat-tab {
+  font-size: 10.5px;
+  padding: 9px 2px;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+}
+
+.tab-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--chat-ok);
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.8);
+  flex-shrink: 0;
+}
+
+.context-status-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+
+.context-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  background: var(--chat-surface-2);
+  border: 1px solid var(--chat-border);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.context-quiet-box {
+  margin-top: 6px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: rgba(11, 16, 32, 0.55);
+  border: 1px solid var(--chat-border);
+}

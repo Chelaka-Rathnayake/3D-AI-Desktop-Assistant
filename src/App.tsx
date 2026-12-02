@@ -43,6 +43,8 @@ export const App: React.FC = () => {
   const [machine, setMachine] = useState<CompanionMachineSnapshot>(() =>
     createInitialMachineSnapshot(DEFAULT_CONFIG.movement.defaultAutonomousWalk),
   );
+  const [awarenessActive, setAwarenessActive] = useState<boolean>(false);
+  const [awarenessDnd, setAwarenessDnd] = useState<boolean>(false);
   const [alwaysOnTop, setAlwaysOnTop] = useState<boolean>(DEFAULT_CONFIG.window.alwaysOnTop);
   const [speech, setSpeech] = useState<SpeechMessage | null>(null);
   const [isBlinking, setIsBlinking] = useState<boolean>(false);
@@ -529,9 +531,109 @@ export const App: React.FC = () => {
           state: prev.wasWalkingBeforeInterrupt ? 'WALKING' : 'IDLE',
           expression: 'neutral',
         }));
+        return;
+      }
+
+      if (aiEvent.type === 'presence') {
+        const nextState = (
+          aiEvent.companionState && validStates.has(aiEvent.companionState)
+            ? aiEvent.companionState
+            : 'IDLE'
+        ) as CompanionState;
+        const nextExpr = (
+          aiEvent.companionExpression && validExpressions.has(aiEvent.companionExpression)
+            ? aiEvent.companionExpression
+            : 'neutral'
+        ) as CompanionExpression;
+
+        setMachine((prev) => {
+          // Never interrupt active conversation, dragging, or walking with a passive context shift
+          if (
+            prev.state === 'TALKING' ||
+            prev.state === 'THINKING' ||
+            prev.state === 'DRAGGING' ||
+            (prev.state === 'WALKING' && nextState !== 'SLEEPING' && nextState !== 'LISTENING')
+          ) {
+            return prev;
+          }
+          return {
+            ...prev,
+            state: nextState,
+            expression: nextExpr,
+          };
+        });
+
+        // For brief passive reactions (not SLEEPING/IDLE), gently relax back to IDLE
+        if (nextState !== 'SLEEPING' && nextState !== 'IDLE' && nextState !== 'LISTENING') {
+          if (reactionTimerRef.current !== null) {
+            window.clearTimeout(reactionTimerRef.current);
+          }
+          reactionTimerRef.current = window.setTimeout(() => {
+            setMachine((prev) => ({
+              ...prev,
+              state: prev.wasWalkingBeforeInterrupt ? 'WALKING' : 'IDLE',
+              expression: 'neutral',
+            }));
+            reactionTimerRef.current = null;
+          }, 3600);
+        }
+        return;
+      }
+
+      if (aiEvent.type === 'proactive') {
+        if (aiEvent.bubbleText) {
+          speakText(aiEvent.bubbleText, 'normal', 5600);
+        }
+        const nextState = (
+          aiEvent.companionState && validStates.has(aiEvent.companionState)
+            ? aiEvent.companionState
+            : 'HAPPY'
+        ) as CompanionState;
+        const nextExpr = (
+          aiEvent.companionExpression && validExpressions.has(aiEvent.companionExpression)
+            ? aiEvent.companionExpression
+            : 'happy'
+        ) as CompanionExpression;
+
+        setMachine((prev) => {
+          if (prev.state === 'TALKING' || prev.state === 'THINKING' || prev.state === 'DRAGGING') {
+            return prev;
+          }
+          return { ...prev, state: nextState, expression: nextExpr };
+        });
+
+        if (reactionTimerRef.current !== null) {
+          window.clearTimeout(reactionTimerRef.current);
+        }
+        reactionTimerRef.current = window.setTimeout(() => {
+          setMachine((prev) => ({
+            ...prev,
+            state: prev.wasWalkingBeforeInterrupt ? 'WALKING' : 'IDLE',
+            expression: 'neutral',
+          }));
+          reactionTimerRef.current = null;
+        }, 4800);
       }
     });
   }, [speakText]);
+
+  // Subscribe to Phase 6 Context Awareness live indicator (opt-in)
+  useEffect(() => {
+    let active = true;
+    void window.companionAPI?.contextGetOverview?.().then((ov) => {
+      if (!active || !ov) return;
+      setAwarenessActive(Boolean(ov.monitoringActive));
+      setAwarenessDnd(Boolean(ov.settings.doNotDisturb));
+    });
+    const unsub = window.companionAPI?.onContextOverview?.((ov) => {
+      setAwarenessActive(Boolean(ov.monitoringActive));
+      setAwarenessDnd(Boolean(ov.settings.doNotDisturb));
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
 
   // Horizontal desktop walking loop (throttled for modest CPU / Intel UHD 620)
   useEffect(() => {
@@ -794,6 +896,25 @@ export const App: React.FC = () => {
             }
           }}
         >
+          {awarenessActive && (
+            <button
+              type="button"
+              className={`awareness-pill ${awarenessDnd ? 'awareness-pill--dnd' : ''}`}
+              title={
+                awarenessDnd
+                  ? 'Context Awareness Active (Do Not Disturb) — Click to pause'
+                  : 'Context Awareness Active (Metadata only) — Click to pause'
+              }
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                void window.companionAPI?.contextUpdateSettings({ paused: true });
+              }}
+            >
+              <span className="awareness-pill__dot" />
+              <span>{awarenessDnd ? 'DND' : 'Aware'}</span>
+            </button>
+          )}
           {isLoadingVrm && shouldRenderVrm && (
             <div className="vrm-loading-badge" role="status">
               Loading 3D model...

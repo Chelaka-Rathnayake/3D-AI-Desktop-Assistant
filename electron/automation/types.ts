@@ -101,3 +101,27 @@ export interface AutomationOverview {
   actionLog: ActionLogEntry[];
   pendingConfirmations: PendingConfirmation[];
 }
+
+export type ActionPlanExecutionStatus =
+  | 'completed'
+  | 'awaiting_confirmation'
+  | 'stopped_on_error'
+  | 'denied'
+  | 'cancelled';
+
+export interface ActionPlanStepRecord {
+  index: number;
+  request: AutomationToolRequest;
+  result: AutomationExecutionResult;
+}
+
+export interface ActionPlanExecutionResult {
+  planId: string;
+  intent: string;
+  ok: boolean;
+  status: ActionPlanExecutionStatus;
+  summary: string;
+  steps: ActionPlanStepRecord[];
+  pendingConfirmation?: PendingConfirmation;
+  remainingStepsCount: number;
+}

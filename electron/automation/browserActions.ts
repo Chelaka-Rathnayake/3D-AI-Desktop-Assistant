@@ -68,3 +68,15 @@ export function buildGoogleSearchUrl(query: string): UrlValidationResult {
   const url = `https://www.google.com/search?q=${encodeURIComponent(clean)}`;
   return { ok: true, normalizedUrl: url };
 }
+
+export function buildYouTubeSearchUrl(query: string): UrlValidationResult {
+  const clean = (query || '').trim();
+  if (!clean) {
+    return { ok: false, error: 'YouTube search query cannot be empty.' };
+  }
+  if (clean.length > 400) {
+    return { ok: false, error: 'YouTube search query is too long.' };
+  }
+  const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(clean)}`;
+  return { ok: true, normalizedUrl: url };
+}

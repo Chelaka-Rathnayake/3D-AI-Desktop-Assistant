@@ -12,10 +12,77 @@ AllowedToolAction = Literal[
     "search_web",
 ]
 
+IntentType = Literal[
+    "conversation",
+    "open_application",
+    "file_folder",
+    "browser_navigation",
+    "web_search",
+    "play_media",
+    "multi_step",
+    "follow_up",
+    "clarification",
+    "correction",
+]
+
 
 class ProposedToolAction(BaseModel):
     action: AllowedToolAction
     arguments: dict[str, Any] = Field(default_factory=dict)
+
+
+class ActionPlan(BaseModel):
+    intent: IntentType = "conversation"
+    steps: list[ProposedToolAction] = Field(default_factory=list)
+    needs_clarification: bool = False
+    clarification_question: str | None = None
+    summary: str = ""
+
+
+class ConversationWorkingState(BaseModel):
+    preferred_user_name: str | None = None
+    user_full_name: str | None = None
+    pending_intent: str | None = None
+    pending_question: str | None = None
+    last_opened_app: str | None = None
+    last_opened_url: str | None = None
+    last_media_query: str | None = None
+    last_search_query: str | None = None
+    last_action_summary: str | None = None
+    last_action_status: str | None = None
+    active_topic: str | None = None
+
+
+class ResponseDiagnostics(BaseModel):
+    provider: ProviderKind
+    model: str
+    intent: IntentType = "conversation"
+    context_messages_used: int = 0
+    memories_used: int = 0
+    latency_ms: int = 0
+    plan_steps: int = 0
+    planner_source: Literal["llm", "planner", "hybrid", "none"] = "none"
+
+
+class ActionFeedbackStep(BaseModel):
+    action: AllowedToolAction
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["executed", "pending_confirmation", "denied", "cancelled", "failed"]
+    detail: str = ""
+    launched_name: str | None = None
+    opened_target: str | None = None
+    search_hit_count: int | None = None
+
+
+class ActionFeedbackRequest(BaseModel):
+    intent: IntentType = "conversation"
+    steps: list[ActionFeedbackStep] = Field(default_factory=list)
+
+
+class ActionFeedbackResponse(BaseModel):
+    ok: bool = True
+    working_state: ConversationWorkingState
+    summary_note: str = ""
 
 EmotionName = Literal[
     "happy",
@@ -107,12 +174,16 @@ class ChatMessageModel(BaseModel):
     role: Literal["user", "assistant"]
     content: str
     emotion: EmotionName | None = None
+    provider: ProviderKind | None = None
+    model: str | None = None
+    intent: IntentType | None = None
     created_at: str
 
 
 class ConversationDetail(BaseModel):
     conversation: ConversationSummary
     messages: list[ChatMessageModel]
+    working_state: ConversationWorkingState = Field(default_factory=ConversationWorkingState)
 
 
 class MemoryCreateRequest(BaseModel):
@@ -138,9 +209,18 @@ class MemorySuggestion(BaseModel):
     content: str
 
 
+class DesktopContextSnapshot(BaseModel):
+    active_app: str | None = Field(default=None, max_length=60)
+    app_category: str | None = Field(default=None, max_length=24)
+    duration_minutes: int | None = Field(default=None, ge=0, le=1440)
+    idle_state: Literal["active", "briefly_idle", "away"] = "active"
+    is_fullscreen: bool = False
+
+
 class ChatRequest(BaseModel):
     conversation_id: str | None = None
     message: str = Field(min_length=1, max_length=4000)
+    desktop_context: DesktopContextSnapshot | None = None
 
 
 class ChatResponse(BaseModel):
@@ -154,6 +234,9 @@ class ChatResponse(BaseModel):
     memory_suggestion: MemorySuggestion | None = None
     memories_used: int = 0
     proposed_action: ProposedToolAction | None = None
+    action_plan: ActionPlan | None = None
+    diagnostics: ResponseDiagnostics | None = None
+    working_state: ConversationWorkingState | None = None
 
 
 class DesktopReactRequest(BaseModel):
@@ -167,6 +250,32 @@ class DesktopReactResponse(BaseModel):
     companion_state: str
     companion_expression: str
     from_ai: bool
+
+
+ProactiveEventType = Literal[
+    "CODING_APP_ACTIVE",
+    "LONG_CODING_SESSION",
+    "GAME_DETECTED",
+    "USER_RETURNED",
+    "BROWSER_ACTIVE",
+]
+
+
+class ProactiveContextRequest(BaseModel):
+    event_type: ProactiveEventType
+    app_name: str | None = Field(default=None, max_length=40)
+    app_category: str | None = Field(default=None, max_length=24)
+    duration_minutes: int | None = Field(default=None, ge=0, le=1440)
+    allow_external_ai: bool = False
+
+
+class ProactiveContextResponse(BaseModel):
+    text: str
+    emotion: EmotionName
+    companion_state: str
+    companion_expression: str
+    from_ai: bool
+    provider: ProviderKind | Literal["personality_local"] = "personality_local"
 
 
 class ProviderHealth(BaseModel):

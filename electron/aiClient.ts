@@ -81,7 +81,17 @@ export class LocalAiBackendClient {
   }
 
   async streamChat(
-    payload: { conversation_id?: string | null; message: string },
+    payload: {
+      conversation_id?: string | null;
+      message: string;
+      desktop_context?: {
+        active_app?: string | null;
+        app_category?: string | null;
+        duration_minutes?: number | null;
+        idle_state?: string;
+        is_fullscreen?: boolean;
+      } | null;
+    },
     callbacks: StreamCallbacks,
     signal?: AbortSignal,
     extraHeaders?: Record<string, string>,

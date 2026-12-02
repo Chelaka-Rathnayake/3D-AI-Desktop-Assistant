@@ -91,7 +91,7 @@ class LocalEmbeddedLlamaProvider(LLMProvider):
         payload = {
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": 384,
+            "max_tokens": 512,
             "stream": False,
         }
         try:
@@ -131,7 +131,7 @@ class LocalEmbeddedLlamaProvider(LLMProvider):
         payload = {
             "messages": messages,
             "temperature": temperature,
-            "max_tokens": 384,
+            "max_tokens": 512,
             "stream": True,
         }
         try:

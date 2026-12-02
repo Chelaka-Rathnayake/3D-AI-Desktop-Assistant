@@ -40,11 +40,14 @@ Models are **not** bundled inside the installer (keeping the installer compact).
 > **License transparency note:** `Qwen2.5-3B-Instruct` was intentionally excluded from the default catalog because it uses the non-commercial *Qwen Research License* rather than Apache-2.0.
 
 ### Observed Local CPU Benchmark (Intel Core i5-8265U / 11.88 GB RAM / Integrated UHD 620)
-- Tested end-to-end with bundled `llama-server.exe` (`-c 2048 -t 4`) + standalone PyInstaller `aira-backend.exe` + verified `Qwen2.5-0.5B-Instruct (Q4_K_M)` (zero Ollama, zero system Python):
-  - **SHA-256 Verification**: Passed
-  - **Combined Cold Startup**: `10.61s`
-  - **Memory Usage**: `llama-server.exe` `540.3 MB` RAM + `aira-backend.exe` `77.7 MB` RAM (`~618 MB` total)
-  - **End-to-end Memory-Injected Reply**: `200 OK`, `memories_used: 1` (observed `~1.6 tok/s` while `electron-builder` NSIS compression was heavily saturating the CPU concurrently; idle CPU throughput is higher, and SSE token streaming shows output incrementally).
+Live side-by-side CPU benchmark using bundled `llama-server.exe` (`-c 4096 -t 4`) across a 4-turn identity, tool-calling, multi-step media, and recall test:
+
+| Model (`Q4_K_M`, Apache-2.0) | Cold Startup | Peak RAM | Avg Speed | Single Tool JSON | Multi-Step Media Plan | Recommendation |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Qwen 2.5 0.5B Instruct** | `3.35s` | `551.6 MB` | `31.16 tok/s` | Malformed syntax | Failed (hallucinated YouTube as app) | Keep for **4 GB RAM / ultra-low-memory** fallback only |
+| **Qwen 2.5 1.5B Instruct** *(Default)* | `3.28s` | `1,758.5 MB` (~1.72 GB) | `12.08 tok/s` | **Exact JSON** | **Exact 2-step `open_url` + YouTube `search_web`** | **Best overall local default** for 8–12 GB laptops |
+
+- **Hardware recommendation**: On an Intel Core i5-8265U with 12 GB RAM, **`Qwen 2.5 1.5B Instruct (Q4_K_M)`** at `4096` context is the sweet spot—accurate tool formatting, much stronger natural banter, ~1.72 GB RAM footprint, and responsive `~12 tok/s` live streaming. Larger 3B+ models run noticeably slower on 15W mobile CPUs without a dedicated GPU, while `0.5B` remains installed as an ultra-lightweight fallback. For complex multi-file coding or deep reasoning, users can connect Gemini, OpenAI, or Claude in **Providers**.
 
 ---
 
@@ -93,8 +96,35 @@ npm run dist:win
 | `npm run build` | Builds React/Three.js renderer (`dist/`) and Electron main/preload (`dist-electron/`) |
 | `npm run dist:win` | Builds full Windows NSIS installer (`release/Aira-Setup-0.4.0.exe`) |
 | `npm run typecheck` | Runs TypeScript checks for renderer & Electron |
-| `npm test` | Runs Vitest unit tests (34 tests across 8 suites) |
-| `npm run test:backend` | Runs Python pytest suite (15 backend, provider, privacy & tool-calling tests) |
+| `npm test` | Runs Vitest unit tests (40 tests across 9 suites) |
+| `npm run test:backend` | Runs Python pytest suite (18 backend, provider, privacy, tool-calling, proactive & A–J tests) |
+
+---
+
+## Intelligence 2.0 — Conversational Reasoning & Multi-Step Orchestration
+
+- **Structured Intent & Continuity Planner (`backend/app/planner.py`)**: Classifies each turn (`conversation`, `open_application`, `file_folder`, `browser_navigation`, `web_search`, `play_media`, `multi_step`, `follow_up`, `clarification`, `correction`), prevents treating full natural-language sentences as application names, and resolves follow-ups and pending intentions (e.g., *"I want to listen to a song"* → *"Perfect by Ed Sheeran"*; *"Open Edge"* → *"Search for Laravel tutorials"*; *"Actually, Shape of You instead"*).
+- **Persistent Working State & Verified Action Feedback**: SQLite tracks per-conversation working state (`preferred_user_name`, `pending_intent`, `last_opened_app`, `last_media_query`, `last_action_summary`) and ingests verified step outcomes from Electron (`POST /api/conversations/{id}/action-feedback`) so Aira never falsely claims unverified actions or music playback succeeded.
+- **Sequential Multi-Step Plan Execution**: Electron's `SafeAutomationManager` executes up to 5 allowlisted steps sequentially, pauses cleanly for explicit confirmation when required, resumes remaining steps upon approval, stops immediately on failure, and supports Google & YouTube browser searches (`search_web` with `engine: "google" | "youtube"`).
+- **Per-Message Provider Diagnostics & Graceful Quota Handoff**: Every assistant reply displays which provider and model handled it (`Gemini · gemini-2.5-flash` or `Local AI · Qwen 2.5 1.5B`). If a cloud provider hits quota (`429`), Aira preserves history & working state and offers a 1-click **Switch to Local AI & Continue** without duplicating turns or falsely equating local and cloud reasoning depth.
+- **Anti-Repetition Personality Discipline**: Preserves Aira's playful, witty, independent tone without asking repetitive project questions or forcing unnecessary follow-up questions after simple desktop actions.
+
+---
+
+## Situational Awareness & Proactive Companion (Phase 6 — Opt-In)
+
+Aira includes an optional, privacy-first **Context Awareness Engine** (`Chat → Context`) that lets her notice basic local desktop context and react naturally without interrupting you.
+
+### How It Works (Metadata Only)
+- **Foreground Application Metadata** (`electron/context/windowsForeground.ts`): Uses a single lightweight hidden Win32 helper (`GetForegroundWindow` + `GetWindowThreadProcessId` + `ProcessName` + `GetWindowRect`/`GetMonitorInfo`, `~2ms` per 4-second poll, ~0% idle CPU) to detect only the active executable name (e.g., `VS Code`, `Microsoft Edge`, `Steam`, `Zoom`), its general category (`coding`, `browser`, `game`, `meeting`, etc.), active duration, and whether it is fullscreen.
+- **OS Idle & Return Detection**: Uses Electron's native `powerMonitor.getSystemIdleTime()` (Win32 `GetLastInputInfo`, zero keystroke capture) to detect `active`, `briefly_idle`, `away`, and `USER_RETURNED`.
+- **Anti-Annoyance Controls**: Configurable interaction frequency (`Low` / `Medium` / `High`), minimum cooldown, per-event cooldown, adaptive backoff when dismissed, **Quiet Hours** (supports overnight windows like `22:00–08:00`), **Do Not Disturb**, automatic **Fullscreen suppression**, and **Meeting app suppression**.
+- **Desktop Presence & Active Indicator**: Gently maps context events to existing VRM states (`HAPPY`/`SURPRISED` on return, `SLEEPING` when away, `CONFUSED`/curious on new apps, `REACTING` for games, `LISTENING` when Chat opens) with a 12-second anti-jitter throttle and a clear **Aware / DND** indicator pill on the desktop overlay (click to pause immediately).
+
+### Mandatory Privacy Model
+- **Opt-In by Default**: Disabled (`enabled: false`) until explicitly turned on in **Chat → Context**, and pauseable in 1 click.
+- **Strictly Never Collected**: No window titles, no keystrokes, no screenshots, no clipboard contents, no browser URLs or page contents, and no microphone input.
+- **Local-Only & Separate from Automation**: Contextual history stays strictly in local RAM (clearable anytime with **Clear History**), is never uploaded or used to train models, never silently calls external cloud APIs (`allowExternalAiForProactive: false` by default), never auto-saves activity to long-term memory, and **never triggers Desktop Automation actions**.
 
 ---
 

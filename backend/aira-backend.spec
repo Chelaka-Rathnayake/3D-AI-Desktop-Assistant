@@ -25,6 +25,8 @@ a = Analysis(
         "uvicorn.lifespan.on",
         "uvicorn.lifespan.off",
         "app.main",
+        "app.planner",
+        "app.proactive",
         "app.tools",
         "app.providers.local_embedded_provider",
         "app.providers.openai_provider",

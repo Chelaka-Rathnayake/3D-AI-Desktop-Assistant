@@ -264,4 +264,74 @@ describe('Phase 5: Safe Windows Desktop Automation', () => {
     manager.clearActionLog();
     expect(manager.loadActionLog()).toHaveLength(0);
   });
+
+  it('orchestrates multi-step action plans sequentially with YouTube search, confirmation pause/resume, and stop-on-error', async () => {
+    const safeNote = path.join(approvedDocs, 'lyrics.txt');
+    fs.writeFileSync(safeNote, 'Perfect lyrics');
+
+    const knownFolders = {
+      home: tmpRoot,
+      desktop: path.join(tmpRoot, 'Desktop'),
+      documents: approvedDocs,
+      downloads: approvedDownloads,
+      pictures: path.join(tmpRoot, 'Pictures'),
+      music: path.join(tmpRoot, 'Music'),
+      videos: path.join(tmpRoot, 'Videos'),
+    };
+
+    const manager = new SafeAutomationManager({
+      dataDir,
+      knownFolders,
+      executor: mockExecutor,
+    });
+
+    // 1. Multi-step media plan: open YouTube + search YouTube
+    const mediaPlan = await manager.executeActionPlan({
+      intent: 'play_media',
+      steps: [
+        { action: 'open_url', arguments: { url: 'https://www.youtube.com' } },
+        { action: 'search_web', arguments: { query: 'Perfect by Ed Sheeran', engine: 'youtube' } },
+      ],
+    });
+    expect(mediaPlan.ok).toBe(true);
+    expect(mediaPlan.status).toBe('completed');
+    expect(mediaPlan.steps).toHaveLength(2);
+    expect(mockExecutor.openExternal).toHaveBeenNthCalledWith(1, 'https://www.youtube.com/');
+    expect(mockExecutor.openExternal).toHaveBeenNthCalledWith(
+      2,
+      'https://www.youtube.com/results?search_query=Perfect%20by%20Ed%20Sheeran',
+    );
+
+    // 2. Multi-step plan stops immediately when step 1 fails (never runs step 2)
+    const stoppedPlan = await manager.executeActionPlan({
+      intent: 'multi_step',
+      steps: [
+        { action: 'open_application', arguments: { application: 'NoSuchAppXYZ' } },
+        { action: 'open_url', arguments: { url: 'https://example.com' } },
+      ],
+    });
+    expect(stoppedPlan.ok).toBe(false);
+    expect(stoppedPlan.status).toBe('stopped_on_error');
+    expect(stoppedPlan.steps).toHaveLength(1);
+    expect(stoppedPlan.remainingStepsCount).toBe(1);
+
+    // 3. Multi-step plan pauses on confirmation-required step (open_file), then resumes step 2 upon approval
+    const pausedPlan = await manager.executeActionPlan({
+      intent: 'multi_step',
+      steps: [
+        { action: 'open_file', arguments: { path: safeNote } },
+        { action: 'open_folder', arguments: { folder: 'Documents' } },
+      ],
+    });
+    expect(pausedPlan.status).toBe('awaiting_confirmation');
+    expect(pausedPlan.pendingConfirmation).toBeDefined();
+    expect(pausedPlan.remainingStepsCount).toBe(1);
+
+    const resumedPlan = await manager.confirmPendingPlanStep(pausedPlan.pendingConfirmation!.id);
+    expect(resumedPlan.ok).toBe(true);
+    expect(resumedPlan.status).toBe('completed');
+    expect(resumedPlan.steps).toHaveLength(2);
+    expect(mockExecutor.openPath).toHaveBeenCalledWith(safeNote);
+    expect(mockExecutor.openPath).toHaveBeenCalledWith(approvedDocs);
+  });
 });

@@ -2,7 +2,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discoverInstalledApps, findBestMatchingApp } from './appDiscovery';
-import { buildGoogleSearchUrl, validateSafeWebUrl } from './browserActions';
+import {
+  buildGoogleSearchUrl,
+  buildYouTubeSearchUrl,
+  validateSafeWebUrl,
+} from './browserActions';
 import {
   getDefaultKnownFolders,
   type KnownFoldersMap,
@@ -14,6 +18,8 @@ import {
   ALL_AUTOMATION_ACTIONS,
   type ActionLogEntry,
   type ActionLogStatus,
+  type ActionPlanExecutionResult,
+  type ActionPlanStepRecord,
   type AutomationActionType,
   type AutomationExecutionResult,
   type AutomationOverview,
@@ -24,6 +30,15 @@ import {
   type DiscoveredApp,
   type PendingConfirmation,
 } from './types';
+
+interface PendingPlanState {
+  planId: string;
+  intent: string;
+  completedSteps: ActionPlanStepRecord[];
+  pausedStepIndex: number;
+  pausedRequest: AutomationToolRequest;
+  remainingSteps: AutomationToolRequest[];
+}
 
 export interface OsActionExecutor {
   openPath: (targetPath: string) => Promise<string>;
@@ -80,6 +95,7 @@ export class SafeAutomationManager {
   private readonly env: NodeJS.ProcessEnv;
 
   private pendingConfirmations = new Map<string, PendingConfirmation>();
+  private pendingPlans = new Map<string, PendingPlanState>();
   private activeAbortController: AbortController | null = null;
   private discoveredAppsCache: DiscoveredApp[] | null = null;
 
@@ -299,6 +315,7 @@ export class SafeAutomationManager {
       cancelledCount += 1;
     }
     this.pendingConfirmations.clear();
+    this.pendingPlans.clear();
     return { cancelledCount };
   }
 
@@ -314,8 +331,11 @@ export class SafeAutomationManager {
         return `Search files for "${String(req.arguments.query ?? '')}"`;
       case 'open_url':
         return `Open website "${String(req.arguments.url ?? '')}"`;
-      case 'search_web':
-        return `Search Google for "${String(req.arguments.query ?? '')}"`;
+      case 'search_web': {
+        const engine = String(req.arguments.engine ?? 'google').toLowerCase();
+        const label = engine === 'youtube' ? 'YouTube' : 'Google';
+        return `Search ${label} for "${String(req.arguments.query ?? '')}"`;
+      }
     }
   }
 
@@ -421,6 +441,7 @@ export class SafeAutomationManager {
     const pending = this.pendingConfirmations.get(pendingId);
     if (!pending) return { cancelled: false };
     this.pendingConfirmations.delete(pendingId);
+    this.pendingPlans.delete(pendingId);
     this.appendLog(
       pending.action,
       pending.summary,
@@ -429,6 +450,227 @@ export class SafeAutomationManager {
       'Action cancelled by user before execution.',
     );
     return { cancelled: true };
+  }
+
+  /**
+   * Executes a multi-step allowlisted action plan sequentially.
+   * Stops immediately on failure or denial; pauses cleanly when any step requires confirmation.
+   */
+  async executeActionPlan(plan: {
+    intent: string;
+    steps: Array<{ action: unknown; arguments?: unknown }>;
+  }): Promise<ActionPlanExecutionResult> {
+    const planId = `plan_${crypto.randomBytes(5).toString('hex')}`;
+    const intent = String(plan?.intent || 'multi_step');
+    const rawSteps = Array.isArray(plan?.steps) ? plan.steps.slice(0, 5) : [];
+
+    if (rawSteps.length === 0) {
+      return {
+        planId,
+        intent,
+        ok: true,
+        status: 'completed',
+        summary: 'No desktop steps to run.',
+        steps: [],
+        remainingStepsCount: 0,
+      };
+    }
+
+    const sanitizedSteps: AutomationToolRequest[] = [];
+    for (const rawStep of rawSteps) {
+      if (!isValidAutomationAction(rawStep?.action)) {
+        return {
+          planId,
+          intent,
+          ok: false,
+          status: 'denied',
+          summary: `Blocked unsupported action '${String(rawStep?.action)}' in plan.`,
+          steps: [],
+          remainingStepsCount: 0,
+        };
+      }
+      sanitizedSteps.push({
+        action: rawStep.action,
+        arguments:
+          rawStep.arguments && typeof rawStep.arguments === 'object'
+            ? (rawStep.arguments as Record<string, unknown>)
+            : {},
+      });
+    }
+
+    return this.runPlanSequence(planId, intent, [], sanitizedSteps, 0);
+  }
+
+  async confirmPendingPlanStep(pendingId: string): Promise<ActionPlanExecutionResult> {
+    const planState = this.pendingPlans.get(pendingId);
+    if (!planState) {
+      // Fallback for single-step pending confirmation
+      const res = await this.confirmPendingAction(pendingId);
+      const req: AutomationToolRequest = { action: res.action, arguments: {} };
+      return {
+        planId: `plan_${crypto.randomBytes(4).toString('hex')}`,
+        intent: res.action,
+        ok: res.ok,
+        status:
+          res.status === 'executed'
+            ? 'completed'
+            : res.status === 'denied'
+              ? 'denied'
+              : res.status === 'cancelled'
+                ? 'cancelled'
+                : 'stopped_on_error',
+        summary: res.detail,
+        steps: [{ index: 0, request: req, result: res }],
+        remainingStepsCount: 0,
+      };
+    }
+
+    this.pendingPlans.delete(pendingId);
+    const stepRes = await this.confirmPendingAction(pendingId);
+    const updatedCompleted: ActionPlanStepRecord[] = [
+      ...planState.completedSteps,
+      {
+        index: planState.pausedStepIndex,
+        request: planState.pausedRequest,
+        result: stepRes,
+      },
+    ];
+
+    if (stepRes.status !== 'executed') {
+      return {
+        planId: planState.planId,
+        intent: planState.intent,
+        ok: false,
+        status:
+          stepRes.status === 'denied'
+            ? 'denied'
+            : stepRes.status === 'cancelled'
+              ? 'cancelled'
+              : 'stopped_on_error',
+        summary: `Stopped at step ${planState.pausedStepIndex + 1}: ${stepRes.detail}`,
+        steps: updatedCompleted,
+        remainingStepsCount: planState.remainingSteps.length,
+      };
+    }
+
+    return this.runPlanSequence(
+      planState.planId,
+      planState.intent,
+      updatedCompleted,
+      planState.remainingSteps,
+      planState.pausedStepIndex + 1,
+    );
+  }
+
+  cancelPendingPlanStep(pendingId: string): ActionPlanExecutionResult {
+    const planState = this.pendingPlans.get(pendingId);
+    this.cancelPendingAction(pendingId);
+
+    if (!planState) {
+      return {
+        planId: `plan_${crypto.randomBytes(4).toString('hex')}`,
+        intent: 'cancelled',
+        ok: false,
+        status: 'cancelled',
+        summary: 'Action cancelled by user.',
+        steps: [],
+        remainingStepsCount: 0,
+      };
+    }
+
+    const cancelledRecord: ActionPlanStepRecord = {
+      index: planState.pausedStepIndex,
+      request: planState.pausedRequest,
+      result: {
+        ok: false,
+        status: 'cancelled',
+        action: planState.pausedRequest.action,
+        summary: this.describeRequest(planState.pausedRequest),
+        detail: 'Action cancelled by user before execution.',
+      },
+    };
+
+    return {
+      planId: planState.planId,
+      intent: planState.intent,
+      ok: false,
+      status: 'cancelled',
+      summary: `Cancelled at step ${planState.pausedStepIndex + 1}. Remaining ${planState.remainingSteps.length} step(s) skipped.`,
+      steps: [...planState.completedSteps, cancelledRecord],
+      remainingStepsCount: planState.remainingSteps.length,
+    };
+  }
+
+  private async runPlanSequence(
+    planId: string,
+    intent: string,
+    completedSteps: ActionPlanStepRecord[],
+    queue: AutomationToolRequest[],
+    startIndex: number,
+  ): Promise<ActionPlanExecutionResult> {
+    const records: ActionPlanStepRecord[] = [...completedSteps];
+
+    for (let i = 0; i < queue.length; i += 1) {
+      const stepIndex = startIndex + i;
+      const stepReq = queue[i];
+      const remaining = queue.slice(i + 1);
+      const res = await this.requestAction(stepReq);
+
+      if (res.status === 'pending_confirmation' && res.pendingConfirmation) {
+        this.pendingPlans.set(res.pendingConfirmation.id, {
+          planId,
+          intent,
+          completedSteps: records,
+          pausedStepIndex: stepIndex,
+          pausedRequest: stepReq,
+          remainingSteps: remaining,
+        });
+        return {
+          planId,
+          intent,
+          ok: true,
+          status: 'awaiting_confirmation',
+          summary: `Step ${stepIndex + 1} requires approval: ${res.summary}`,
+          steps: [...records, { index: stepIndex, request: stepReq, result: res }],
+          pendingConfirmation: res.pendingConfirmation,
+          remainingStepsCount: remaining.length,
+        };
+      }
+
+      records.push({ index: stepIndex, request: stepReq, result: res });
+
+      if (res.status !== 'executed') {
+        return {
+          planId,
+          intent,
+          ok: false,
+          status:
+            res.status === 'denied'
+              ? 'denied'
+              : res.status === 'cancelled'
+                ? 'cancelled'
+                : 'stopped_on_error',
+          summary: `Stopped at step ${stepIndex + 1}: ${res.detail}`,
+          steps: records,
+          remainingStepsCount: remaining.length,
+        };
+      }
+    }
+
+    const summary =
+      records.length === 1
+        ? records[0].result.detail
+        : `Completed all ${records.length} step(s): ${records.map((r) => r.result.detail).join(' → ')}`;
+
+    return {
+      planId,
+      intent,
+      ok: true,
+      status: 'completed',
+      summary,
+      steps: records,
+      remainingStepsCount: 0,
+    };
   }
 
   private async executeValidated(
@@ -595,7 +837,9 @@ export class SafeAutomationManager {
 
         case 'search_web': {
           const query = String(req.arguments.query ?? '').trim();
-          const built = buildGoogleSearchUrl(query);
+          const engine = String(req.arguments.engine ?? 'google').toLowerCase();
+          const built =
+            engine === 'youtube' ? buildYouTubeSearchUrl(query) : buildGoogleSearchUrl(query);
           if (!built.ok || !built.normalizedUrl) {
             const detail = built.error ?? 'Invalid search query.';
             this.appendLog(req.action, summary, req.arguments, 'failed', detail);
@@ -603,7 +847,10 @@ export class SafeAutomationManager {
           }
 
           await this.executor.openExternal(built.normalizedUrl);
-          const detail = `Searched Google for "${query}".`;
+          const detail =
+            engine === 'youtube'
+              ? `Opened YouTube search results for "${query}".`
+              : `Searched Google for "${query}".`;
           this.appendLog(req.action, summary, req.arguments, 'executed', detail);
           return {
             ok: true,

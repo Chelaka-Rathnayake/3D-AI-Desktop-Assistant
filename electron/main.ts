@@ -6,6 +6,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  powerMonitor,
   safeStorage,
   screen,
   shell,
@@ -18,10 +19,19 @@ import path from 'node:path';
 import { LocalAiBackendClient } from './aiClient';
 import { SafeAutomationManager } from './automation/automationManager';
 import type {
+  ActionPlanExecutionResult,
   AutomationExecutionResult,
   AutomationPermissionsPatch,
   AutomationToolRequest,
 } from './automation/types';
+import { ContextAwarenessManager } from './context/contextManager';
+import type {
+  ContextAwarenessSettings,
+  ContextAwarenessSettingsPatch,
+  ContextEventRecord,
+  ContextOverview,
+  ContextPresenceReaction,
+} from './context/types';
 import {
   clampPositionToWorkArea,
   computeSettingsCollapsedBounds,
@@ -77,6 +87,7 @@ let aiClient: LocalAiBackendClient = new LocalAiBackendClient(config.backend.url
 let runtimeManager: EmbeddedRuntimeManager | null = null;
 let credentialStore: SecureCredentialStore | null = null;
 let automationManager: SafeAutomationManager | null = null;
+let contextManager: ContextAwarenessManager | null = null;
 let cachedActiveProvider: string = 'local_embedded';
 let activeStreamAbort: AbortController | null = null;
 let activeDownloadAbort: AbortController | null = null;
@@ -331,17 +342,49 @@ function buildProviderKeyHeaders(
   provider: string,
   apiKeyOverride?: string,
 ): Record<string, string> | undefined {
+  const headers: Record<string, string> = {};
+  const localModelName = runtimeManager?.getStatus().llamaModelName;
+  if (localModelName) {
+    headers['X-Aira-Local-Model'] = localModelName;
+  }
+
   if (apiKeyOverride && apiKeyOverride.trim()) {
-    return { 'X-Aira-Provider-Key': apiKeyOverride.trim() };
+    headers['X-Aira-Provider-Key'] = apiKeyOverride.trim();
+  } else if (credentialStore && isCredentialProviderId(provider)) {
+    const decrypted = credentialStore.getDecryptedKey(provider);
+    if (decrypted) {
+      headers['X-Aira-Provider-Key'] = decrypted;
+    }
   }
-  if (!credentialStore || !isCredentialProviderId(provider)) {
-    return undefined;
+  return Object.keys(headers).length > 0 ? headers : undefined;
+}
+
+async function reportPlanFeedbackToBackend(
+  conversationId: string | null | undefined,
+  planResult: ActionPlanExecutionResult,
+): Promise<void> {
+  if (!conversationId || !planResult.steps.length) return;
+  try {
+    await aiClient.requestJson(
+      'POST',
+      `/api/conversations/${encodeURIComponent(conversationId)}/action-feedback`,
+      {
+        intent: planResult.intent,
+        steps: planResult.steps.map((s) => ({
+          action: s.request.action,
+          arguments: s.request.arguments,
+          status: s.result.status,
+          detail: s.result.detail,
+          launched_name: s.result.launchedName ?? null,
+          opened_target: s.result.openedTarget ?? null,
+          search_hit_count: s.result.searchResults?.length ?? null,
+        })),
+      },
+      5000,
+    );
+  } catch {
+    // Non-fatal if backend is offline
   }
-  const decrypted = credentialStore.getDecryptedKey(provider);
-  if (!decrypted) {
-    return undefined;
-  }
-  return { 'X-Aira-Provider-Key': decrypted };
 }
 
 async function resolveActiveProviderId(): Promise<string> {
@@ -374,10 +417,16 @@ function openChatWindow(): void {
   chatWindow = createOrFocusChatWindow(chatWindow, mainWindow, config, () => {
     chatWindow = null;
   });
+  contextManager?.recordUserEngaged();
+  sendCompanionAiEvent({
+    type: 'presence',
+    companionState: 'LISTENING',
+    companionExpression: 'neutral',
+  });
 }
 
 function sendCompanionAiEvent(event: {
-  type: 'thinking' | 'talking' | 'reply' | 'idle';
+  type: 'thinking' | 'talking' | 'reply' | 'idle' | 'presence' | 'proactive';
   bubbleText?: string;
   emotion?: string;
   companionState?: string;
@@ -386,6 +435,76 @@ function sendCompanionAiEvent(event: {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send('companion:ai-event', event);
   }
+}
+
+function broadcastContextOverview(overview: ContextOverview): void {
+  if (chatWindow && !chatWindow.isDestroyed()) {
+    chatWindow.webContents.send('context:overview', overview);
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('context:overview', overview);
+  }
+}
+
+async function handleProactiveContextCandidate(
+  event: ContextEventRecord,
+  settings: ContextAwarenessSettings,
+): Promise<void> {
+  const speakableTypes = new Set([
+    'CODING_APP_ACTIVE',
+    'LONG_CODING_SESSION',
+    'GAME_DETECTED',
+    'USER_RETURNED',
+    'BROWSER_ACTIVE',
+  ]);
+  if (!speakableTypes.has(event.type)) return;
+
+  const durationMinutes =
+    typeof event.durationSeconds === 'number'
+      ? Math.max(1, Math.round(event.durationSeconds / 60))
+      : undefined;
+
+  // Never send external API key unless user explicitly allowed external AI for proactive lines
+  const headers = settings.allowExternalAiForProactive
+    ? buildProviderKeyHeaders(cachedActiveProvider)
+    : undefined;
+
+  const res = await aiClient.requestJson<{
+    text: string;
+    emotion: string;
+    companion_state: string;
+    companion_expression: string;
+  }>(
+    'POST',
+    '/api/proactive',
+    {
+      event_type: event.type,
+      app_name: event.appName ?? null,
+      app_category: event.appCategory ?? null,
+      duration_minutes: durationMinutes ?? null,
+      allow_external_ai: Boolean(settings.allowExternalAiForProactive),
+    },
+    9000,
+    headers,
+  );
+
+  if (res.ok && res.data?.text) {
+    sendCompanionAiEvent({
+      type: 'proactive',
+      bubbleText: res.data.text,
+      emotion: res.data.emotion,
+      companionState: res.data.companion_state,
+      companionExpression: res.data.companion_expression,
+    });
+  }
+}
+
+function handleContextPresenceReaction(reaction: ContextPresenceReaction): void {
+  sendCompanionAiEvent({
+    type: 'presence',
+    companionState: reaction.companionState,
+    companionExpression: reaction.companionExpression,
+  });
 }
 
 function createWindowsOsExecutor() {
@@ -897,10 +1016,37 @@ function registerIpcHandlers(): void {
         const activeProvider = await resolveActiveProviderId();
         const headers = buildProviderKeyHeaders(activeProvider);
 
+        // Include strictly metadata-only desktop context when user has opted into Context Awareness
+        let desktopContext: {
+          active_app?: string | null;
+          app_category?: string | null;
+          duration_minutes?: number | null;
+          idle_state?: string;
+          is_fullscreen?: boolean;
+        } | null = null;
+        if (contextManager) {
+          let ctxOv = contextManager.getOverview();
+          if (ctxOv.monitoringActive && ctxOv.settings.foregroundAppDetection && !ctxOv.currentApp) {
+            ctxOv = await contextManager.tick();
+          }
+          if (ctxOv.monitoringActive) {
+            desktopContext = {
+              active_app: ctxOv.currentApp?.displayName ?? null,
+              app_category: ctxOv.currentApp?.category ?? null,
+              duration_minutes: ctxOv.currentApp
+                ? Math.max(0, Math.round(ctxOv.currentApp.durationSeconds / 60))
+                : null,
+              idle_state: ctxOv.idleState,
+              is_fullscreen: ctxOv.isFullscreen,
+            };
+          }
+        }
+
         await aiClient.streamChat(
           {
             conversation_id: payload.conversation_id ?? null,
             message: String(payload.message ?? ''),
+            desktop_context: desktopContext,
           },
           {
             onMeta: (meta) => {
@@ -1140,6 +1286,92 @@ function registerIpcHandlers(): void {
     },
   );
 
+  ipcMain.handle(
+    'automation:execute-plan',
+    async (
+      _event,
+      payload: {
+        conversationId?: string | null;
+        intent: string;
+        steps: AutomationToolRequest[];
+      },
+    ): Promise<ActionPlanExecutionResult> => {
+      if (!automationManager) {
+        return {
+          planId: 'plan_unavailable',
+          intent: payload?.intent ?? 'multi_step',
+          ok: false,
+          status: 'stopped_on_error',
+          summary: 'Automation manager is not initialized.',
+          steps: [],
+          remainingStepsCount: 0,
+        };
+      }
+      const planResult = await automationManager.executeActionPlan({
+        intent: payload?.intent ?? 'multi_step',
+        steps: Array.isArray(payload?.steps) ? payload.steps : [],
+      });
+      await reportPlanFeedbackToBackend(payload?.conversationId, planResult);
+
+      const lastStep = planResult.steps[planResult.steps.length - 1];
+      if (lastStep) {
+        sendAutomationFeedbackToCompanion(lastStep.result, 'chat');
+      }
+      return planResult;
+    },
+  );
+
+  ipcMain.handle(
+    'automation:confirm-plan-step',
+    async (
+      _event,
+      payload: { conversationId?: string | null; pendingId: string },
+    ): Promise<ActionPlanExecutionResult> => {
+      if (!automationManager) {
+        return {
+          planId: 'plan_unavailable',
+          intent: 'confirm',
+          ok: false,
+          status: 'stopped_on_error',
+          summary: 'Automation manager is not initialized.',
+          steps: [],
+          remainingStepsCount: 0,
+        };
+      }
+      const planResult = await automationManager.confirmPendingPlanStep(String(payload?.pendingId ?? ''));
+      await reportPlanFeedbackToBackend(payload?.conversationId, planResult);
+
+      const lastStep = planResult.steps[planResult.steps.length - 1];
+      if (lastStep) {
+        sendAutomationFeedbackToCompanion(lastStep.result, 'confirm');
+      }
+      return planResult;
+    },
+  );
+
+  ipcMain.handle(
+    'automation:cancel-plan-step',
+    async (
+      _event,
+      payload: { conversationId?: string | null; pendingId: string },
+    ): Promise<ActionPlanExecutionResult> => {
+      if (!automationManager) {
+        return {
+          planId: 'plan_unavailable',
+          intent: 'cancelled',
+          ok: false,
+          status: 'cancelled',
+          summary: 'Action cancelled.',
+          steps: [],
+          remainingStepsCount: 0,
+        };
+      }
+      const planResult = automationManager.cancelPendingPlanStep(String(payload?.pendingId ?? ''));
+      await reportPlanFeedbackToBackend(payload?.conversationId, planResult);
+      return planResult;
+    },
+  );
+
   ipcMain.handle('automation:confirm', async (_event, pendingId: string) => {
     if (!automationManager) {
       return {
@@ -1242,6 +1474,44 @@ function registerIpcHandlers(): void {
     automationManager.removeApprovedDirectory(String(dirPath));
     return automationManager.getOverview(false);
   });
+
+  // --- Phase 6: Situational Awareness & Proactive Companion IPC ---
+  ipcMain.handle('context:get-overview', () => {
+    if (!contextManager) {
+      throw new Error('Context awareness manager is not initialized.');
+    }
+    return contextManager.getOverview();
+  });
+
+  ipcMain.handle('context:update-settings', (_event, patch: ContextAwarenessSettingsPatch) => {
+    if (!contextManager) {
+      throw new Error('Context awareness manager is not initialized.');
+    }
+    const overview = contextManager.saveSettings(patch ?? {});
+    updateTrayMenu();
+    return overview;
+  });
+
+  ipcMain.handle('context:clear-history', () => {
+    if (!contextManager) {
+      throw new Error('Context awareness manager is not initialized.');
+    }
+    return contextManager.clearHistory();
+  });
+
+  ipcMain.handle('context:dismiss-proactive', () => {
+    if (!contextManager) {
+      throw new Error('Context awareness manager is not initialized.');
+    }
+    return contextManager.recordProactiveDismissed();
+  });
+
+  ipcMain.handle('context:poll-now', () => {
+    if (!contextManager) {
+      throw new Error('Context awareness manager is not initialized.');
+    }
+    return contextManager.tick();
+  });
 }
 
 app.whenReady().then(() => {
@@ -1274,6 +1544,31 @@ app.whenReady().then(() => {
     },
     executor: createWindowsOsExecutor(),
   });
+
+  contextManager = new ContextAwarenessManager({
+    dataDir: runtimeUserDataDir,
+    getIdleSeconds: () => {
+      try {
+        return powerMonitor.getSystemIdleTime();
+      } catch {
+        return 0;
+      }
+    },
+    isChatActive: () =>
+      Boolean(
+        activeStreamAbort ||
+          (chatWindow && !chatWindow.isDestroyed() && chatWindow.isFocused()),
+      ),
+    onOverviewChanged: (overview) => broadcastContextOverview(overview),
+    onPresenceReaction: (reaction) => handleContextPresenceReaction(reaction),
+    onProactiveCandidate: (ev, settings) => {
+      void handleProactiveContextCandidate(ev, settings);
+    },
+  });
+
+  if (!isSmokeTest && !smokeTestVrmPath) {
+    contextManager.startIfOptedIn();
+  }
 
   runtimeManager = new EmbeddedRuntimeManager({
     isPackaged: app.isPackaged,
@@ -1346,11 +1641,13 @@ app.on('before-quit', () => {
     activeStreamAbort.abort();
     activeStreamAbort = null;
   }
+  contextManager?.shutdown();
   automationManager?.stopAllActions();
   runtimeManager?.shutdownAll();
 });
 
 app.on('will-quit', () => {
+  contextManager?.shutdown();
   runtimeManager?.shutdownAll();
   globalShortcut.unregisterAll();
   if (tray) {

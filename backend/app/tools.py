@@ -4,7 +4,14 @@ import json
 import re
 from typing import Any
 
-from .schemas import AllowedToolAction, ProposedToolAction
+from .planner import KNOWN_WEBSITE_MAP, is_safe_app_entity, plan_user_turn
+from .schemas import (
+    ActionPlan,
+    AllowedToolAction,
+    ConversationWorkingState,
+    IntentType,
+    ProposedToolAction,
+)
 
 ALLOWED_TOOLS: tuple[AllowedToolAction, ...] = (
     "open_application",
@@ -16,55 +23,49 @@ ALLOWED_TOOLS: tuple[AllowedToolAction, ...] = (
 )
 
 _ALLOWED_TOOL_SET: set[str] = set(ALLOWED_TOOLS)
+_ALLOWED_INTENT_SET: set[str] = {
+    "conversation",
+    "open_application",
+    "file_folder",
+    "browser_navigation",
+    "web_search",
+    "play_media",
+    "multi_step",
+    "follow_up",
+    "clarification",
+    "correction",
+}
 
-TOOL_SYSTEM_INSTRUCTIONS = """Windows Desktop Actions (Safe Tool-Calling):
-- You can perform ONLY these 6 controlled Windows desktop actions when the user clearly asks:
-  1. open_application: {"action": "open_application", "arguments": {"application": "<app name, e.g. Calculator, Notepad, Visual Studio Code, Chrome, Edge>"}}
+TOOL_SYSTEM_INSTRUCTIONS = """Windows Desktop Actions (Safe Structured Tool-Calling):
+- You can propose ONLY these 6 safe Windows actions when the user clearly wants a desktop/browser action:
+  1. open_application: {"action": "open_application", "arguments": {"application": "<clean app name ONLY, e.g. Calculator, Notepad, Visual Studio Code, Google Chrome, Microsoft Edge>"}}
   2. open_folder: {"action": "open_folder", "arguments": {"folder": "<Downloads | Documents | Desktop | Pictures | Music | Videos | approved folder path>"}}
   3. open_file: {"action": "open_file", "arguments": {"path": "<file path inside an approved folder>"}}
   4. search_files: {"action": "search_files", "arguments": {"query": "<filename or keyword>", "directory": "<optional folder name>"}}
   5. open_url: {"action": "open_url", "arguments": {"url": "<https://website.com>"}}
-  6. search_web: {"action": "search_web", "arguments": {"query": "<Google search query>"}}
-- NEVER generate or attempt to run shell commands, PowerShell, CMD, Python code execution, or destructive file operations (delete/move/overwrite).
-- When performing one of these 6 actions:
-  1. Write a short, natural in-character reply FIRST (e.g., "[emotion:playful] Opening Chrome. What are we searching for?").
-  2. Append ONE structured tool tag at the very end of your reply in this exact format:
-     [tool:{"action":"open_application","arguments":{"application":"Chrome"}}]
-- Do NOT include a [tool:...] tag for normal conversation, questions, explanations, or unsupported/destructive requests."""
+  6. search_web: {"action": "search_web", "arguments": {"query": "<search query>", "engine": "<google | youtube>"}}
+- NEVER pass a full sentence or website name (like "YouTube") to open_application. Use open_url or search_web instead.
+- NEVER generate or attempt shell commands, PowerShell, CMD, Python code execution, or destructive file operations.
+- NEVER claim music or video playback already started—only say you opened YouTube/browser search results.
+- For a single action, append at the end of your reply:
+  [tool:{"action":"open_application","arguments":{"application":"Notepad"}}]
+- For a multi-step sequence (max 5 steps), append at the end of your reply:
+  [plan:{"intent":"play_media","steps":[{"action":"open_url","arguments":{"url":"https://www.youtube.com"}},{"action":"search_web","arguments":{"query":"Perfect Ed Sheeran official music video","engine":"youtube"}}]}]
+- Do NOT emit [tool:...] or [plan:...] for ordinary conversation, questions, explanations, or unsupported requests."""
 
-_TOOL_PREFIX_RE = re.compile(r"\[tool\s*:\s*", re.IGNORECASE)
-_FENCED_ACTION_RE = re.compile(
-    r"```(?:json)?\s*(\{\s*\"action\"\s*:.*?\})\s*```",
+_TAG_PREFIX_RE = re.compile(r"\[(tool|plan)\s*:\s*", re.IGNORECASE)
+_PSEUDO_FUNC_TAG_RE = re.compile(
+    r"\[(?:open_application|open_folder|open_file|search_files|open_url|search_web)\s*\([^\]]*\)\]",
+    re.IGNORECASE,
+)
+_FENCED_JSON_RE = re.compile(
+    r"```(?:json)?\s*(\{\s*\"(?:action|intent|steps)\"\s*:.*?\})\s*```",
     re.IGNORECASE | re.DOTALL,
-)
-
-_KNOWN_FOLDER_ALIASES: dict[str, str] = {
-    "downloads": "Downloads",
-    "download": "Downloads",
-    "documents": "Documents",
-    "document": "Documents",
-    "my documents": "Documents",
-    "desktop": "Desktop",
-    "pictures": "Pictures",
-    "photos": "Pictures",
-    "music": "Music",
-    "videos": "Videos",
-    "home": "Home",
-}
-
-_NEGATIVE_OR_QUESTION_RE = re.compile(
-    r"\b(?:don't|do\s+not|never|stop|cancel|how\s+to|how\s+do\s+i|what\s+is|explain|why\s+does)\b",
-    re.IGNORECASE,
-)
-
-_GREETING_PREFIX_RE = re.compile(
-    r"^(?:(?:hey|hi|yo|ok|okay)\s+)?(?:aira[\s,:-]+)?(?:please\s+)?(?:(?:can|could|would|will)\s+you\s+)?(?:please\s+)?",
-    re.IGNORECASE,
 )
 
 
 def validate_tool_payload(payload: Any) -> ProposedToolAction | None:
-    """Strictly validates a decoded JSON object against the 6 allowlisted actions."""
+    """Strictly validates a decoded JSON object against the 6 allowlisted actions and safe entity rules."""
     if not isinstance(payload, dict):
         return None
     action = payload.get("action")
@@ -74,16 +75,16 @@ def validate_tool_payload(payload: Any) -> ProposedToolAction | None:
     if action_clean not in _ALLOWED_TOOL_SET:
         return None
 
-    raw_args = payload.get("arguments", {})
+    # Support shorthand keys directly on step dict (e.g. {"action": "open_url", "url": "..."})
+    raw_args = payload.get("arguments")
     if not isinstance(raw_args, dict):
-        return None
+        raw_args = {k: v for k, v in payload.items() if k != "action"}
 
     clean_args: dict[str, Any] = {}
     for key, val in raw_args.items():
         if isinstance(key, str) and isinstance(val, (str, int, float, bool)):
             clean_args[key.strip()] = val.strip() if isinstance(val, str) else val
 
-    # Verify required argument for each allowlisted tool
     required_key = {
         "open_application": "application",
         "open_folder": "folder",
@@ -97,10 +98,80 @@ def validate_tool_payload(payload: Any) -> ProposedToolAction | None:
     if not isinstance(req_val, str) or not req_val.strip():
         return None
 
+    # Guard against LLM passing a known website or whole sentence into open_application
+    if action_clean == "open_application":
+        lower_app = req_val.lower()
+        if lower_app in KNOWN_WEBSITE_MAP:
+            return ProposedToolAction(
+                action="open_url",
+                arguments={"url": KNOWN_WEBSITE_MAP[lower_app]},
+            )
+        if not is_safe_app_entity(req_val):
+            return None
+
+    if action_clean == "search_web":
+        engine = str(clean_args.get("engine", "google")).lower().strip()
+        clean_args["engine"] = "youtube" if engine == "youtube" else "google"
+
     return ProposedToolAction(
         action=action_clean,  # type: ignore[arg-type]
         arguments=clean_args,
     )
+
+
+def validate_plan_payload(payload: Any) -> ActionPlan | None:
+    """Validates a structured multi-step plan payload against the 6 allowlisted actions."""
+    if not isinstance(payload, dict):
+        return None
+    raw_steps = payload.get("steps")
+    if not isinstance(raw_steps, list):
+        single = validate_tool_payload(payload)
+        if single is not None:
+            return ActionPlan(intent=_infer_intent_from_steps([single]), steps=[single])
+        return None
+
+    validated_steps: list[ProposedToolAction] = []
+    for item in raw_steps[:5]:
+        step = validate_tool_payload(item)
+        if step is not None:
+            validated_steps.append(step)
+
+    if not validated_steps:
+        return None
+
+    raw_intent = str(payload.get("intent", "")).strip().lower()
+    intent: IntentType = (
+        raw_intent  # type: ignore[assignment]
+        if raw_intent in _ALLOWED_INTENT_SET
+        else _infer_intent_from_steps(validated_steps)
+    )
+    return ActionPlan(
+        intent=intent,
+        steps=validated_steps,
+        summary=str(payload.get("summary", "")).strip()[:200],
+    )
+
+
+def _infer_intent_from_steps(steps: list[ProposedToolAction]) -> IntentType:
+    if not steps:
+        return "conversation"
+    if len(steps) > 1:
+        if any(
+            s.action == "search_web" and s.arguments.get("engine") == "youtube"
+            for s in steps
+        ):
+            return "play_media"
+        return "multi_step"
+    first = steps[0]
+    if first.action == "open_application":
+        return "open_application"
+    if first.action in ("open_folder", "open_file", "search_files"):
+        return "file_folder"
+    if first.action == "open_url":
+        return "browser_navigation"
+    if first.action == "search_web":
+        return "play_media" if first.arguments.get("engine") == "youtube" else "web_search"
+    return "conversation"
 
 
 def _extract_balanced_json_object(text: str, start_idx: int) -> tuple[str, int] | None:
@@ -134,25 +205,23 @@ def _extract_balanced_json_object(text: str, start_idx: int) -> tuple[str, int] 
     return None
 
 
-def parse_and_strip_tool_tag(text: str) -> tuple[str, ProposedToolAction | None]:
+def parse_and_strip_tool_or_plan(text: str) -> tuple[str, ActionPlan | None]:
     """
-    Extracts and removes a [tool:{...}] tag (or standalone fenced action JSON) from an LLM reply.
-    Invalid or disallowed tool actions are still stripped so raw JSON never leaks into chat.
+    Extracts and removes [tool:{...}] or [plan:{...}] tags (or standalone fenced action JSON)
+    from an LLM reply. Disallowed or malformed tags are stripped so raw JSON never leaks into chat.
     """
     if not text:
         return "", None
 
-    proposed: ProposedToolAction | None = None
+    extracted_plan: ActionPlan | None = None
     cleaned = text
 
-    # 1. Scan for [tool:{...}] tags (balanced braces to safely support URLs and nested quotes)
     while True:
-        match = _TOOL_PREFIX_RE.search(cleaned)
+        match = _TAG_PREFIX_RE.search(cleaned)
         if not match:
             break
         brace_start = cleaned.find("{", match.end())
         if brace_start == -1:
-            # Strip malformed trailing [tool:...
             cleaned = cleaned[: match.start()].rstrip()
             break
 
@@ -163,201 +232,103 @@ def parse_and_strip_tool_tag(text: str) -> tuple[str, ProposedToolAction | None]
 
         json_str, after_brace = balanced
         end_idx = after_brace
-        # Consume optional whitespace and closing ']'
         while end_idx < len(cleaned) and cleaned[end_idx].isspace():
             end_idx += 1
         if end_idx < len(cleaned) and cleaned[end_idx] == "]":
             end_idx += 1
 
-        if proposed is None:
+        if extracted_plan is None:
             try:
                 decoded = json.loads(json_str)
-                proposed = validate_tool_payload(decoded)
+                extracted_plan = validate_plan_payload(decoded)
             except json.JSONDecodeError:
-                proposed = None
+                extracted_plan = None
 
         cleaned = (cleaned[: match.start()] + " " + cleaned[end_idx:]).strip()
 
-    # 2. Fallback: fenced JSON block containing {"action": ..., "arguments": ...}
-    if proposed is None:
-        fenced = _FENCED_ACTION_RE.search(cleaned)
+    if extracted_plan is None:
+        fenced = _FENCED_JSON_RE.search(cleaned)
         if fenced:
             try:
                 decoded = json.loads(fenced.group(1))
-                validated = validate_tool_payload(decoded)
+                validated = validate_plan_payload(decoded)
                 if validated is not None:
-                    proposed = validated
+                    extracted_plan = validated
                     cleaned = (cleaned[: fenced.start()] + " " + cleaned[fenced.end() :]).strip()
             except json.JSONDecodeError:
                 pass
 
-    # 3. Fallback: entire reply is a raw JSON action object
-    if proposed is None and cleaned.startswith("{") and cleaned.endswith("}"):
+    if extracted_plan is None and cleaned.startswith("{") and cleaned.endswith("}"):
         try:
             decoded = json.loads(cleaned)
-            validated = validate_tool_payload(decoded)
+            validated = validate_plan_payload(decoded)
             if validated is not None:
-                proposed = validated
+                extracted_plan = validated
                 cleaned = ""
         except json.JSONDecodeError:
             pass
 
+    cleaned = _PSEUDO_FUNC_TAG_RE.sub("", cleaned)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
-    return cleaned, proposed
+    return cleaned, extracted_plan
+
+
+# Backwards-compatible aliases used by existing Phase 5 tests
+def parse_and_strip_tool_tag(text: str) -> tuple[str, ProposedToolAction | None]:
+    cleaned, plan = parse_and_strip_tool_or_plan(text)
+    first = plan.steps[0] if plan and plan.steps else None
+    return cleaned, first
 
 
 def detect_explicit_tool_intent(user_message: str) -> ProposedToolAction | None:
-    """
-    Safe deterministic intent parser used ONLY as a fallback when a lightweight local model
-    omits the [tool:...] tag on an unambiguous imperative Windows desktop request.
-    Never triggers on questions, explanations, negative commands, or destructive phrasing.
-    """
-    raw = (user_message or "").strip()
-    if not raw or len(raw) > 260:
-        return None
-    if _NEGATIVE_OR_QUESTION_RE.search(raw):
-        return None
-
-    normalized = _GREETING_PREFIX_RE.sub("", raw).strip()
-    normalized = normalized.rstrip(".!?").strip()
-    if not normalized:
-        return None
-
-    # 1. Explicit Google / web search
-    web_search = re.match(
-        r"^(?:(?:search\s+(?:google|the\s+web|online)\s+for)|(?:google\s+search(?:\s+for)?)|(?:google)|(?:look\s+up\s+online))\s+(.+)$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if web_search:
-        query = web_search.group(1).strip().strip("\"'")
-        if query:
-            return ProposedToolAction(action="search_web", arguments={"query": query})
-
-    # 2. Explicit file search in approved directories
-    file_search = re.match(
-        r"^(?:search|find|look)\s+(?:for\s+)?(?:my\s+)?files?\s+(?:named\s+|called\s+|matching\s+|for\s+)?(.+?)(?:\s+in\s+(?:my\s+)?(downloads|documents|desktop|pictures|music|videos|home)(?:\s+folder)?)?$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if file_search:
-        query = file_search.group(1).strip().strip("\"'")
-        directory = file_search.group(2)
-        if query:
-            args: dict[str, Any] = {"query": query}
-            if directory:
-                args["directory"] = _KNOWN_FOLDER_ALIASES.get(directory.lower(), directory)
-            return ProposedToolAction(action="search_files", arguments=args)
-
-    # 3. Open URL (explicit http/https or clear domain)
-    url_match = re.match(
-        r"^(?:open|visit|go\s+to|browse(?:\s+to)?)\s+(?:the\s+website\s+|website\s+|url\s+)?((?:https?://\S+)|(?:www\.\S+)|(?:[a-z0-9-]+\.(?:com|org|net|io|dev|edu|gov|ai|co|gg|tv|me)(?:/\S*)?))$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if url_match:
-        target_url = url_match.group(1).strip().strip("\"'")
-        if target_url:
-            return ProposedToolAction(action="open_url", arguments={"url": target_url})
-
-    # 4. Open explicit Windows file path (e.g. "open file C:\Users\...\notes.txt")
-    file_path_match = re.match(
-        r"^(?:open|show|view)\s+(?:the\s+)?(?:file\s+)?([a-zA-Z]:\\[^\n\"']+\.[a-zA-Z0-9]{1,8})$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if file_path_match:
-        return ProposedToolAction(
-            action="open_file",
-            arguments={"path": file_path_match.group(1).strip()},
-        )
-
-    # 5. Open explicit Windows folder path (e.g. "open folder C:\Users\...\Documents")
-    folder_path_match = re.match(
-        r"^(?:open|show)\s+(?:the\s+)?(?:folder|directory)\s+([a-zA-Z]:\\[^\n\"']+)$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if folder_path_match:
-        return ProposedToolAction(
-            action="open_folder",
-            arguments={"folder": folder_path_match.group(1).strip()},
-        )
-
-    # 6. Open known Windows folder by name ("open downloads", "open my documents folder", "open desktop")
-    folder_name_match = re.match(
-        r"^(?:open|show)\s+(?:the\s+|my\s+)?(downloads?|documents?|my\s+documents|desktop|pictures|photos|music|videos|home)(?:\s+(?:folder|directory))?$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if folder_name_match:
-        key = folder_name_match.group(1).strip().lower()
-        canonical = _KNOWN_FOLDER_ALIASES.get(key)
-        if canonical:
-            return ProposedToolAction(action="open_folder", arguments={"folder": canonical})
-
-    # 7. Open / launch application ("open calculator", "open vs code", "launch chrome", "start notepad")
-    app_match = re.match(
-        r"^(?:open|launch|start|run)\s+(?:the\s+)?(?:app\s+|application\s+)?([a-zA-Z0-9][a-zA-Z0-9 .+\-_]{1,50})$",
-        normalized,
-        re.IGNORECASE,
-    )
-    if app_match:
-        candidate = app_match.group(1).strip()
-        lower = candidate.lower()
-        # Avoid hijacking generic non-app phrases like "open a conversation" or "open up"
-        blocked_targets = {
-            "up",
-            "it",
-            "this",
-            "that",
-            "a chat",
-            "a conversation",
-            "a file",
-            "a folder",
-            "a website",
-            "the door",
-            "your mind",
-        }
-        if lower not in blocked_targets and not lower.startswith("a ") and not lower.startswith("an "):
-            return ProposedToolAction(
-                action="open_application",
-                arguments={"application": candidate},
-            )
-
-    return None
+    outcome = plan_user_turn(user_message, ConversationWorkingState())
+    return outcome.plan.steps[0] if outcome.plan.steps else None
 
 
 def extract_tool_call_and_clean_reply(
     raw_reply: str,
     user_message: str,
 ) -> tuple[str, ProposedToolAction | None]:
-    """
-    Extracts a validated ProposedToolAction from the LLM reply (stripping raw tool tags),
-    or falls back to deterministic intent detection for explicit user desktop commands.
-    """
-    cleaned, proposed = parse_and_strip_tool_tag(raw_reply)
-    if proposed is None:
-        proposed = detect_explicit_tool_intent(user_message)
-    return cleaned, proposed
+    cleaned, plan = parse_and_strip_tool_or_plan(raw_reply)
+    if plan and plan.steps:
+        return cleaned, plan.steps[0]
+    fallback = detect_explicit_tool_intent(user_message)
+    return cleaned, fallback
 
 
 def default_action_reply(proposed: ProposedToolAction) -> str:
-    """Provides a natural in-character reply if the model emitted only a tool tag."""
+    """Provides a concise, honest in-character reply if the model emitted only a tool/plan tag."""
     if proposed.action == "open_application":
         app = proposed.arguments.get("application", "that app")
-        return f"On it—opening {app} for you."
+        return f"Opening {app}."
     if proposed.action == "open_folder":
         folder = proposed.arguments.get("folder", "that folder")
-        return f"Opening your {folder} folder now."
+        return f"Opening your {folder} folder."
     if proposed.action == "open_file":
-        return "I've prepared to open that file—let's check permissions first."
+        return "Ready to open that file once you approve."
     if proposed.action == "search_files":
         query = proposed.arguments.get("query", "")
-        return f"Searching your approved folders for \"{query}\" now."
+        return f"Searching your approved folders for \"{query}\"."
     if proposed.action == "open_url":
-        return "Opening that link in your browser now."
+        return "Opening that page in your browser."
     if proposed.action == "search_web":
         query = proposed.arguments.get("query", "")
-        return f"Pulling up a Google search for \"{query}\"."
-    return "Handling that desktop action for you now."
+        engine = str(proposed.arguments.get("engine", "google")).lower()
+        if engine == "youtube":
+            return f"Opening YouTube search results for \"{query}\"."
+        return f"Searching Google for \"{query}\"."
+    return "Running that desktop action now."
+
+
+def default_plan_reply(plan: ActionPlan) -> str:
+    if plan.needs_clarification and plan.clarification_question:
+        return plan.clarification_question
+    if not plan.steps:
+        return ""
+    if len(plan.steps) == 1:
+        return default_action_reply(plan.steps[0])
+    if plan.intent == "play_media":
+        query_step = next((s for s in plan.steps if s.action == "search_web"), None)
+        q = query_step.arguments.get("query", "that track") if query_step else "that track"
+        return f"Opening YouTube and searching for \"{q}\" in your browser."
+    return f"Running {len(plan.steps)} desktop steps in order now."

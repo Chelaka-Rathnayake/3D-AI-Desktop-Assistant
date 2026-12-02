@@ -169,15 +169,75 @@ export interface ConversationSummary {
   updated_at: string;
 }
 
+export type IntentType =
+  | 'conversation'
+  | 'open_application'
+  | 'file_folder'
+  | 'browser_navigation'
+  | 'web_search'
+  | 'play_media'
+  | 'multi_step'
+  | 'follow_up'
+  | 'clarification'
+  | 'correction';
+
+export interface ResponseDiagnostics {
+  provider: ProviderKind;
+  model: string;
+  intent: IntentType;
+  context_messages_used: number;
+  memories_used: number;
+  latency_ms: number;
+  plan_steps: number;
+  planner_source: 'llm' | 'planner' | 'hybrid' | 'none';
+}
+
+export interface ActionPlan {
+  intent: IntentType;
+  steps: AutomationToolRequest[];
+  needs_clarification: boolean;
+  clarification_question?: string | null;
+  summary: string;
+}
+
+export type ActionPlanExecutionStatus =
+  | 'completed'
+  | 'awaiting_confirmation'
+  | 'stopped_on_error'
+  | 'denied'
+  | 'cancelled';
+
+export interface ActionPlanStepRecord {
+  index: number;
+  request: AutomationToolRequest;
+  result: AutomationExecutionResult;
+}
+
+export interface ActionPlanExecutionResult {
+  planId: string;
+  intent: string;
+  ok: boolean;
+  status: ActionPlanExecutionStatus;
+  summary: string;
+  steps: ActionPlanStepRecord[];
+  pendingConfirmation?: PendingConfirmation;
+  remainingStepsCount: number;
+}
+
 export interface ChatMessage {
   id: number | string;
   conversation_id: string;
   role: 'user' | 'assistant';
   content: string;
   emotion?: AiEmotionName | null;
+  provider?: ProviderKind | null;
+  model?: string | null;
+  intent?: IntentType | null;
+  diagnostics?: ResponseDiagnostics;
   created_at: string;
   streaming?: boolean;
   actionResult?: AutomationExecutionResult;
+  planResult?: ActionPlanExecutionResult;
 }
 
 export interface ConversationDetail {
@@ -230,7 +290,7 @@ export interface BackendApiResult<T> {
 }
 
 export interface CompanionAiEvent {
-  type: 'thinking' | 'talking' | 'reply' | 'idle';
+  type: 'thinking' | 'talking' | 'reply' | 'idle' | 'presence' | 'proactive';
   bubbleText?: string;
   emotion?: string;
   companionState?: string;
@@ -347,4 +407,90 @@ export interface AutomationOverview {
   discoveredApps: DiscoveredApp[];
   actionLog: ActionLogEntry[];
   pendingConfirmations: PendingConfirmation[];
+}
+
+// --- Phase 6: Situational Awareness & Proactive Companion ---
+export type AppCategory =
+  | 'coding'
+  | 'browser'
+  | 'game'
+  | 'meeting'
+  | 'creative'
+  | 'media'
+  | 'productivity'
+  | 'communication'
+  | 'system'
+  | 'self'
+  | 'other';
+
+export type IdleState = 'active' | 'briefly_idle' | 'away';
+
+export type ContextEventType =
+  | 'APP_CHANGED'
+  | 'USER_IDLE'
+  | 'USER_RETURNED'
+  | 'GAME_DETECTED'
+  | 'CODING_APP_ACTIVE'
+  | 'LONG_CODING_SESSION'
+  | 'BROWSER_ACTIVE'
+  | 'FULLSCREEN_APP_ACTIVE'
+  | 'MEETING_ACTIVE';
+
+export type ProactiveFrequency = 'low' | 'medium' | 'high';
+
+export interface ContextAwarenessSettings {
+  enabled: boolean;
+  paused: boolean;
+  foregroundAppDetection: boolean;
+  idleDetection: boolean;
+  proactiveMessagesEnabled: boolean;
+  briefIdleSeconds: number;
+  awayIdleSeconds: number;
+  longCodingBreakMinutes: number;
+  proactiveFrequency: ProactiveFrequency;
+  minCooldownMinutes: number;
+  quietHoursEnabled: boolean;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  doNotDisturb: boolean;
+  suppressInFullscreen: boolean;
+  suppressInMeetings: boolean;
+  allowExternalAiForProactive: boolean;
+}
+
+export type ContextAwarenessSettingsPatch = Partial<ContextAwarenessSettings>;
+
+export interface DetectedAppInfo {
+  processName: string;
+  displayName: string;
+  category: AppCategory;
+  isFullscreen: boolean;
+  sinceIso: string;
+  durationSeconds: number;
+}
+
+export interface ContextEventRecord {
+  id: string;
+  type: ContextEventType;
+  timestamp: string;
+  summary: string;
+  appName?: string;
+  appCategory?: AppCategory;
+  idleState?: IdleState;
+  durationSeconds?: number;
+  proactiveTriggered: boolean;
+  suppressedReason?: string;
+}
+
+export interface ContextOverview {
+  settings: ContextAwarenessSettings;
+  monitoringActive: boolean;
+  currentApp: DetectedAppInfo | null;
+  idleState: IdleState;
+  idleSeconds: number;
+  isFullscreen: boolean;
+  inQuietHours: boolean;
+  nextProactiveAllowedAt: string | null;
+  dismissedStreak: number;
+  recentEvents: ContextEventRecord[];
 }

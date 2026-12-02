@@ -1,4 +1,5 @@
 import type {
+  ActionPlanExecutionResult,
   AiAppSettings,
   AutomationExecutionResult,
   AutomationOverview,
@@ -9,6 +10,8 @@ import type {
   BackendHealth,
   ChatStreamEvent,
   CompanionAiEvent,
+  ContextAwarenessSettingsPatch,
+  ContextOverview,
   ConversationDetail,
   ConversationSummary,
   CredentialProviderId,
@@ -252,6 +255,19 @@ export interface CompanionBridge {
     request: AutomationToolRequest;
     source?: 'chat' | 'ui';
   }) => Promise<AutomationExecutionResult>;
+  automationExecutePlan: (payload: {
+    conversationId?: string | null;
+    intent: string;
+    steps: AutomationToolRequest[];
+  }) => Promise<ActionPlanExecutionResult>;
+  automationConfirmPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
+  automationCancelPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
   automationConfirm: (pendingId: string) => Promise<AutomationExecutionResult>;
   automationCancel: (pendingId: string) => Promise<{ cancelled: boolean }>;
   automationStopAll: () => Promise<{ cancelledCount: number }>;
@@ -268,6 +284,14 @@ export interface CompanionBridge {
     error?: string;
   }>;
   automationRemoveApprovedDir: (dirPath: string) => Promise<AutomationOverview>;
+
+  // Phase 6: Situational Awareness & Proactive Companion API (opt-in, separate from automation)
+  contextGetOverview: () => Promise<ContextOverview>;
+  contextUpdateSettings: (patch: ContextAwarenessSettingsPatch) => Promise<ContextOverview>;
+  contextClearHistory: () => Promise<ContextOverview>;
+  contextDismissProactive: () => Promise<ContextOverview>;
+  contextPollNow: () => Promise<ContextOverview>;
+  onContextOverview: (callback: (overview: ContextOverview) => void) => () => void;
 }
 
 declare global {
