@@ -1,27 +1,39 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
+  ActionPlan,
   AiAppSettings,
   AiEmotionName,
+  AutomationExecutionResult,
+  AutomationOverview,
+  AutomationPermissionsPatch,
+  AutomationToolRequest,
   BackendHealth,
   ChatMessage,
+  ContextAwarenessSettingsPatch,
+  ContextOverview,
   ConversationSummary,
   CredentialStatusMap,
   EmotionalState,
+  FileSearchHit,
   MemoryCategory,
   MemoryRecord,
   MemorySuggestion,
   ModelDownloadProgress,
+  ProposedToolAction,
   ProviderKind,
   ProviderSettings,
+  ResponseDiagnostics,
   RuntimeConfig,
   RuntimeOverview,
   RuntimeTestResult,
 } from '../types/ai';
+import { AutomationTab } from './AutomationTab';
+import { ContextTab } from './ContextTab';
 import { ModelsSetupTab } from './ModelsSetupTab';
 import { ProviderHubTab } from './ProviderHubTab';
 import '../styles/chat.css';
 
-type ActiveTab = 'chat' | 'providers' | 'models' | 'memory' | 'settings';
+type ActiveTab = 'chat' | 'actions' | 'context' | 'providers' | 'models' | 'memory' | 'settings';
 
 const DEFAULT_SETTINGS: AiAppSettings = {
   provider: {
@@ -75,8 +87,14 @@ export const ChatApp: React.FC = () => {
   const [isStreaming, setIsStreaming] = useState<boolean>(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [chatErrorFallbackLocal, setChatErrorFallbackLocal] = useState<boolean>(false);
+  const [lastFailedMessage, setLastFailedMessage] = useState<string | null>(null);
+  const [localHandoffNotice, setLocalHandoffNotice] = useState<string | null>(null);
   const [memorySuggestion, setMemorySuggestion] = useState<MemorySuggestion | null>(null);
   const [credentialStatus, setCredentialStatus] = useState<CredentialStatusMap | null>(null);
+  const [automationOverview, setAutomationOverview] = useState<AutomationOverview | null>(null);
+  const [contextOverview, setContextOverview] = useState<ContextOverview | null>(null);
+
+  const lastSubmittedTextRef = useRef<string>('');
 
   // Memory management state
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
@@ -184,8 +202,30 @@ export const ChatApp: React.FC = () => {
     }
   }, []);
 
+  const loadAutomationOverview = useCallback(async (refreshApps: boolean = false) => {
+    if (!window.companionAPI?.automationGetOverview) return;
+    try {
+      const overview = await window.companionAPI.automationGetOverview(refreshApps);
+      setAutomationOverview(overview);
+    } catch {
+      // ignore outside Electron
+    }
+  }, []);
+
+  const loadContextOverview = useCallback(async () => {
+    if (!window.companionAPI?.contextGetOverview) return;
+    try {
+      const overview = await window.companionAPI.contextGetOverview();
+      setContextOverview(overview);
+    } catch {
+      // ignore outside Electron
+    }
+  }, []);
+
   const bootstrap = useCallback(async () => {
     await loadCredentialStatus();
+    await loadAutomationOverview(false);
+    await loadContextOverview();
     await loadRuntimeOverview();
     await refreshHealth();
     await loadSettings();
@@ -194,7 +234,17 @@ export const ChatApp: React.FC = () => {
     if (list && list.length > 0) {
       await openConversation(list[0].id);
     }
-  }, [loadCredentialStatus, loadRuntimeOverview, refreshHealth, loadSettings, loadMemories, loadConversations, openConversation]);
+  }, [
+    loadCredentialStatus,
+    loadAutomationOverview,
+    loadContextOverview,
+    loadRuntimeOverview,
+    refreshHealth,
+    loadSettings,
+    loadMemories,
+    loadConversations,
+    openConversation,
+  ]);
 
   useEffect(() => {
     document.title = 'Aira — Chat & AI Brain';
@@ -218,9 +268,14 @@ export const ChatApp: React.FC = () => {
       }
     });
 
+    const unsubContext = window.companionAPI?.onContextOverview?.((overview) => {
+      setContextOverview(overview);
+    });
+
     return () => {
       unsubStatus?.();
       unsubDownload?.();
+      unsubContext?.();
     };
   }, [loadRuntimeOverview, refreshHealth]);
 
@@ -251,6 +306,9 @@ export const ChatApp: React.FC = () => {
         const replyEmotion = (event.payload.emotion as AiEmotionName | undefined) ?? 'neutral';
         const nextEmotionState = event.payload.emotional_state as EmotionalState | undefined;
         const suggestion = event.payload.memory_suggestion as MemorySuggestion | null | undefined;
+        const proposedAction = event.payload.proposed_action as ProposedToolAction | null | undefined;
+        const actionPlan = event.payload.action_plan as ActionPlan | null | undefined;
+        const diagnostics = event.payload.diagnostics as ResponseDiagnostics | null | undefined;
         const convId = String(event.payload.conversation_id ?? '');
 
         setMessages((prev) =>
@@ -261,6 +319,10 @@ export const ChatApp: React.FC = () => {
                   conversation_id: convId || msg.conversation_id,
                   content: finalReply || msg.content,
                   emotion: replyEmotion,
+                  provider: diagnostics?.provider ?? msg.provider,
+                  model: diagnostics?.model ?? msg.model,
+                  intent: diagnostics?.intent ?? msg.intent,
+                  diagnostics: diagnostics ?? undefined,
                   streaming: false,
                 }
               : msg,
@@ -274,13 +336,54 @@ export const ChatApp: React.FC = () => {
           setMemorySuggestion(suggestion);
         }
 
+        const planSteps = actionPlan?.steps?.length
+          ? actionPlan.steps
+          : proposedAction
+            ? [proposedAction]
+            : [];
+
+        if (planSteps.length > 0 && window.companionAPI?.automationExecutePlan) {
+          const targetMsgId = event.streamId;
+          void window.companionAPI
+            .automationExecutePlan({
+              conversationId: convId || activeConversationId,
+              intent: actionPlan?.intent ?? planSteps[0].action,
+              steps: planSteps,
+            })
+            .then((planRes) => {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === targetMsgId ? { ...msg, planResult: planRes } : msg,
+                ),
+              );
+              void loadAutomationOverview(false);
+            });
+        } else if (proposedAction && window.companionAPI?.automationExecute) {
+          const targetMsgId = event.streamId;
+          void window.companionAPI
+            .automationExecute({ request: proposedAction, source: 'chat' })
+            .then((actionRes) => {
+              setMessages((prev) =>
+                prev.map((msg) =>
+                  msg.id === targetMsgId ? { ...msg, actionResult: actionRes } : msg,
+                ),
+              );
+              void loadAutomationOverview(false);
+            });
+        }
+
+        setLastFailedMessage(null);
         activeStreamIdRef.current = null;
         setIsStreaming(false);
         void loadConversations();
       } else if (event.type === 'error') {
         const detail = String(event.payload.detail ?? 'AI request failed.');
+        const canFallback = Boolean(event.payload.can_fallback_to_local);
         setChatError(detail);
-        setChatErrorFallbackLocal(Boolean(event.payload.can_fallback_to_local));
+        setChatErrorFallbackLocal(canFallback);
+        if (canFallback && lastSubmittedTextRef.current) {
+          setLastFailedMessage(lastSubmittedTextRef.current);
+        }
         setMessages((prev) =>
           prev.filter((msg) => !(msg.id === event.streamId && !msg.content.trim())),
         );
@@ -288,47 +391,62 @@ export const ChatApp: React.FC = () => {
         setIsStreaming(false);
       }
     });
-  }, [loadConversations]);
+  }, [activeConversationId, loadAutomationOverview, loadConversations]);
+
+  const sendMessageText = useCallback(
+    (rawText: string, appendUserBubble: boolean = true) => {
+      const text = rawText.trim();
+      if (!text || isStreaming || !window.companionAPI?.aiStartChatStream) return;
+
+      lastSubmittedTextRef.current = text;
+      setChatError(null);
+      setChatErrorFallbackLocal(false);
+      setLastFailedMessage(null);
+      setMemorySuggestion(null);
+
+      const nowIso = new Date().toISOString();
+      const streamId = `stream_${Date.now()}`;
+      activeStreamIdRef.current = streamId;
+      setIsStreaming(true);
+
+      const assistantPlaceholder: ChatMessage = {
+        id: streamId,
+        conversation_id: activeConversationId ?? '',
+        role: 'assistant',
+        content: '',
+        created_at: nowIso,
+        streaming: true,
+      };
+
+      if (appendUserBubble) {
+        const userMsg: ChatMessage = {
+          id: `user_${Date.now()}`,
+          conversation_id: activeConversationId ?? '',
+          role: 'user',
+          content: text,
+          created_at: nowIso,
+        };
+        setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
+      } else {
+        setMessages((prev) => [...prev, assistantPlaceholder]);
+      }
+
+      window.companionAPI.aiStartChatStream({
+        streamId,
+        conversation_id: activeConversationId,
+        message: text,
+      });
+    },
+    [activeConversationId, isStreaming],
+  );
 
   const handleSendMessage = useCallback(() => {
     const text = inputText.trim();
-    if (!text || isStreaming || !window.companionAPI?.aiStartChatStream) return;
-
-    setChatError(null);
-    setChatErrorFallbackLocal(false);
-    setMemorySuggestion(null);
+    if (!text || isStreaming) return;
     setInputText('');
-
-    const nowIso = new Date().toISOString();
-    const streamId = `stream_${Date.now()}`;
-    activeStreamIdRef.current = streamId;
-    setIsStreaming(true);
-
-    const userMsg: ChatMessage = {
-      id: `user_${Date.now()}`,
-      conversation_id: activeConversationId ?? '',
-      role: 'user',
-      content: text,
-      created_at: nowIso,
-    };
-
-    const assistantPlaceholder: ChatMessage = {
-      id: streamId,
-      conversation_id: activeConversationId ?? '',
-      role: 'assistant',
-      content: '',
-      created_at: nowIso,
-      streaming: true,
-    };
-
-    setMessages((prev) => [...prev, userMsg, assistantPlaceholder]);
-
-    window.companionAPI.aiStartChatStream({
-      streamId,
-      conversation_id: activeConversationId,
-      message: text,
-    });
-  }, [activeConversationId, inputText, isStreaming]);
+    setLocalHandoffNotice(null);
+    sendMessageText(text, true);
+  }, [inputText, isStreaming, sendMessageText]);
 
   const handleCancelStream = useCallback(() => {
     window.companionAPI?.aiCancelChatStream();
@@ -583,6 +701,223 @@ export const ChatApp: React.FC = () => {
     [refreshHealth],
   );
 
+  // --- Phase 5: Safe Windows Desktop Automation handlers ---
+  const handleUpdateAutomationPermissions = useCallback(
+    async (patch: AutomationPermissionsPatch) => {
+      if (!window.companionAPI?.automationUpdatePermissions) return;
+      await window.companionAPI.automationUpdatePermissions(patch);
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleExecuteAutomationAction = useCallback(
+    async (request: AutomationToolRequest): Promise<AutomationExecutionResult | null> => {
+      if (!window.companionAPI?.automationExecute) return null;
+      const res = await window.companionAPI.automationExecute({ request, source: 'ui' });
+      await loadAutomationOverview(false);
+      return res;
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleConfirmPendingAction = useCallback(
+    async (pendingId: string, targetMsgId?: number | string): Promise<AutomationExecutionResult | null> => {
+      if (!window.companionAPI?.automationConfirm) return null;
+      const res = await window.companionAPI.automationConfirm(pendingId);
+      if (targetMsgId !== undefined) {
+        setMessages((prev) =>
+          prev.map((m) => (m.id === targetMsgId ? { ...m, actionResult: res } : m)),
+        );
+      } else {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.actionResult?.pendingConfirmation?.id === pendingId
+              ? { ...m, actionResult: res }
+              : m,
+          ),
+        );
+      }
+      await loadAutomationOverview(false);
+      return res;
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleCancelPendingAction = useCallback(
+    async (pendingId: string, targetMsgId?: number | string) => {
+      if (!window.companionAPI?.automationCancel) return;
+      await window.companionAPI.automationCancel(pendingId);
+      setMessages((prev) =>
+        prev.map((m) => {
+          const matches =
+            (targetMsgId !== undefined && m.id === targetMsgId) ||
+            m.actionResult?.pendingConfirmation?.id === pendingId;
+          if (!matches || !m.actionResult) return m;
+          return {
+            ...m,
+            actionResult: {
+              ...m.actionResult,
+              ok: false,
+              status: 'cancelled',
+              detail: 'Action cancelled by user.',
+              pendingConfirmation: undefined,
+            },
+          };
+        }),
+      );
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
+  const handleStopAllAutomation = useCallback(async () => {
+    if (!window.companionAPI?.automationStopAll) return;
+    await window.companionAPI.automationStopAll();
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.actionResult?.status === 'pending_confirmation'
+          ? {
+              ...m,
+              actionResult: {
+                ...m.actionResult,
+                ok: false,
+                status: 'cancelled',
+                detail: 'Cancelled via Emergency Stop.',
+                pendingConfirmation: undefined,
+              },
+            }
+          : m,
+      ),
+    );
+    await loadAutomationOverview(false);
+  }, [loadAutomationOverview]);
+
+  const handleClearAutomationLog = useCallback(async () => {
+    if (!window.companionAPI?.automationClearLog) return;
+    await window.companionAPI.automationClearLog();
+    await loadAutomationOverview(false);
+  }, [loadAutomationOverview]);
+
+  const handlePickCustomApp = useCallback(async () => {
+    if (!window.companionAPI?.automationPickCustomApp) return;
+    const res = await window.companionAPI.automationPickCustomApp();
+    if (!res.canceled && res.overview) {
+      setAutomationOverview(res.overview);
+    }
+  }, []);
+
+  const handleRemoveCustomApp = useCallback(async (appId: string) => {
+    if (!window.companionAPI?.automationRemoveCustomApp) return;
+    const updated = await window.companionAPI.automationRemoveCustomApp(appId);
+    setAutomationOverview(updated);
+  }, []);
+
+  const handlePickApprovedDir = useCallback(async () => {
+    if (!window.companionAPI?.automationPickApprovedDir) return;
+    const res = await window.companionAPI.automationPickApprovedDir();
+    if (!res.canceled && res.overview) {
+      setAutomationOverview(res.overview);
+    }
+  }, []);
+
+  const handleRemoveApprovedDir = useCallback(async (dirPath: string) => {
+    if (!window.companionAPI?.automationRemoveApprovedDir) return;
+    const updated = await window.companionAPI.automationRemoveApprovedDir(dirPath);
+    setAutomationOverview(updated);
+  }, []);
+
+  const handleSwitchToLocalAndContinue = useCallback(async () => {
+    const pendingText = lastFailedMessage;
+    await handleSwitchProvider('local_embedded');
+    setLocalHandoffNotice(
+      'Switched to Local AI (CPU). Your conversation history & memories are preserved—note that smaller local models have lower reasoning depth than cloud models.',
+    );
+    if (pendingText) {
+      // Do not duplicate the user bubble already visible in Chat; SQLite also deduplicates the turn
+      sendMessageText(pendingText, false);
+    }
+  }, [handleSwitchProvider, lastFailedMessage, sendMessageText]);
+
+  const handleConfirmPlanStep = useCallback(
+    async (pendingId: string, msgId: number | string) => {
+      if (!window.companionAPI?.automationConfirmPlanStep) return;
+      const res = await window.companionAPI.automationConfirmPlanStep({
+        conversationId: activeConversationId,
+        pendingId,
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, planResult: res } : m)),
+      );
+      await loadAutomationOverview(false);
+    },
+    [activeConversationId, loadAutomationOverview],
+  );
+
+  const handleCancelPlanStep = useCallback(
+    async (pendingId: string, msgId: number | string) => {
+      if (!window.companionAPI?.automationCancelPlanStep) return;
+      const res = await window.companionAPI.automationCancelPlanStep({
+        conversationId: activeConversationId,
+        pendingId,
+      });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, planResult: res } : m)),
+      );
+      await loadAutomationOverview(false);
+    },
+    [activeConversationId, loadAutomationOverview],
+  );
+
+  // --- Phase 6: Situational Awareness & Context Settings handlers ---
+  const handleUpdateContextSettings = useCallback(
+    async (patch: ContextAwarenessSettingsPatch) => {
+      if (!window.companionAPI?.contextUpdateSettings) return;
+      const updated = await window.companionAPI.contextUpdateSettings(patch);
+      setContextOverview(updated);
+    },
+    [],
+  );
+
+  const handleClearContextHistory = useCallback(async () => {
+    if (!window.companionAPI?.contextClearHistory) return;
+    const updated = await window.companionAPI.contextClearHistory();
+    setContextOverview(updated);
+  }, []);
+
+  const handlePollContextNow = useCallback(async () => {
+    if (!window.companionAPI?.contextPollNow) return;
+    const updated = await window.companionAPI.contextPollNow();
+    setContextOverview(updated);
+  }, []);
+
+  const handleSaveContextPrefToMemory = useCallback(
+    async (summaryText: string) => {
+      if (!window.companionAPI?.aiAddMemory) return;
+      await window.companionAPI.aiAddMemory({
+        category: 'preference',
+        content: summaryText,
+      });
+      await loadMemories();
+    },
+    [loadMemories],
+  );
+
+  const handleOpenSearchHit = useCallback(
+    async (hit: FileSearchHit, msgId: number | string) => {
+      if (!window.companionAPI?.automationExecute) return;
+      const req: AutomationToolRequest = hit.isDirectory
+        ? { action: 'open_folder', arguments: { folder: hit.path } }
+        : { action: 'open_file', arguments: { path: hit.path } };
+      const res = await window.companionAPI.automationExecute({ request: req, source: 'chat' });
+      setMessages((prev) =>
+        prev.map((m) => (m.id === msgId ? { ...m, actionResult: res } : m)),
+      );
+      await loadAutomationOverview(false);
+    },
+    [loadAutomationOverview],
+  );
+
   const providerDisplayName = (p?: ProviderKind): string => {
     switch (p) {
       case 'local_embedded':
@@ -654,7 +989,7 @@ export const ChatApp: React.FC = () => {
         </div>
       </header>
 
-      <nav className="chat-tabs chat-tabs--5" role="tablist">
+      <nav className="chat-tabs chat-tabs--7" role="tablist">
         <button
           type="button"
           role="tab"
@@ -663,6 +998,34 @@ export const ChatApp: React.FC = () => {
           onClick={() => setActiveTab('chat')}
         >
           Chat
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'actions'}
+          className={`chat-tab ${activeTab === 'actions' ? 'chat-tab--active' : ''}`}
+          onClick={() => {
+            setActiveTab('actions');
+            void loadAutomationOverview(false);
+          }}
+        >
+          Actions
+          {automationOverview && automationOverview.pendingConfirmations.length > 0
+            ? ` (${automationOverview.pendingConfirmations.length})`
+            : ''}
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'context'}
+          className={`chat-tab ${activeTab === 'context' ? 'chat-tab--active' : ''}`}
+          onClick={() => {
+            setActiveTab('context');
+            void loadContextOverview();
+          }}
+        >
+          {contextOverview?.monitoringActive && <span className="tab-live-dot" />}
+          Context
         </button>
         <button
           type="button"
@@ -713,7 +1076,7 @@ export const ChatApp: React.FC = () => {
             void refreshHealth();
           }}
         >
-          Personality
+          Persona
         </button>
       </nav>
 
@@ -853,11 +1216,226 @@ export const ChatApp: React.FC = () => {
                     {msg.emotion && msg.role === 'assistant' && (
                       <span className="msg-emotion">{msg.emotion}</span>
                     )}
+                    {msg.role === 'assistant' && msg.provider && (
+                      <span
+                        className="msg-diag"
+                        title={
+                          msg.diagnostics
+                            ? `Provider: ${providerDisplayName(msg.provider)} (${msg.model ?? ''}) · Intent: ${msg.diagnostics.intent} · Context: ${msg.diagnostics.context_messages_used} msgs · ${msg.diagnostics.latency_ms}ms`
+                            : `Provider: ${providerDisplayName(msg.provider)}${msg.model ? ` · ${msg.model}` : ''}`
+                        }
+                      >
+                        {providerDisplayName(msg.provider)}
+                        {msg.model ? ` · ${msg.model}` : ''}
+                      </span>
+                    )}
                   </div>
                   <div className="msg-content">
                     {msg.content || (msg.streaming ? 'Thinking...' : '')}
                     {msg.streaming && <span className="stream-cursor" aria-hidden="true" />}
                   </div>
+
+                  {msg.planResult && (
+                    <div
+                      className={`action-card action-card--${
+                        msg.planResult.status === 'completed'
+                          ? 'executed'
+                          : msg.planResult.status === 'awaiting_confirmation'
+                            ? 'pending_confirmation'
+                            : msg.planResult.status === 'denied'
+                              ? 'denied'
+                              : msg.planResult.status === 'cancelled'
+                                ? 'cancelled'
+                                : 'failed'
+                      }`}
+                    >
+                      <div className="action-card__header">
+                        <span
+                          className={`action-status action-status--${
+                            msg.planResult.status === 'completed'
+                              ? 'executed'
+                              : msg.planResult.status === 'awaiting_confirmation'
+                                ? 'pending_confirmation'
+                                : msg.planResult.status === 'denied'
+                                  ? 'denied'
+                                  : msg.planResult.status === 'cancelled'
+                                    ? 'cancelled'
+                                    : 'failed'
+                          }`}
+                        >
+                          {msg.planResult.status === 'awaiting_confirmation'
+                            ? 'Confirm Step'
+                            : msg.planResult.status.replace(/_/g, ' ')}
+                        </span>
+                        <strong>
+                          {msg.planResult.steps.length > 1
+                            ? `Multi-Step Plan (${msg.planResult.steps.length} step${msg.planResult.steps.length === 1 ? '' : 's'})`
+                            : msg.planResult.steps[0]?.result.summary ?? 'Desktop Action'}
+                        </strong>
+                      </div>
+
+                      <div className="plan-steps-list">
+                        {msg.planResult.steps.map((stepRec) => (
+                          <div key={stepRec.index} className="plan-step-row">
+                            <div className="plan-step-row__top">
+                              <span className="plan-step-num">#{stepRec.index + 1}</span>
+                              <span className={`action-status action-status--${stepRec.result.status}`}>
+                                {stepRec.result.status === 'pending_confirmation'
+                                  ? 'pending'
+                                  : stepRec.result.status}
+                              </span>
+                              <strong>{stepRec.result.summary}</strong>
+                            </div>
+                            <div className="action-card__detail">{stepRec.result.detail}</div>
+
+                            {stepRec.result.searchResults &&
+                              stepRec.result.searchResults.length > 0 && (
+                                <div className="search-hit-list">
+                                  {stepRec.result.searchResults.slice(0, 10).map((hit) => (
+                                    <button
+                                      key={hit.path}
+                                      type="button"
+                                      className="search-hit-btn"
+                                      onClick={() => void handleOpenSearchHit(hit, msg.id)}
+                                      title={`Open ${hit.path}`}
+                                    >
+                                      <span>
+                                        {hit.isDirectory ? '📁' : '📄'} {hit.name}
+                                      </span>
+                                      <span className="search-hit-btn__path">{hit.path}</span>
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                          </div>
+                        ))}
+                      </div>
+
+                      {msg.planResult.status === 'awaiting_confirmation' &&
+                        msg.planResult.pendingConfirmation && (
+                          <div className="inline-actions">
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--primary"
+                              onClick={() =>
+                                void handleConfirmPlanStep(
+                                  msg.planResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Approve &amp; Continue
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--danger"
+                              onClick={() =>
+                                void handleCancelPlanStep(
+                                  msg.planResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Cancel Plan
+                            </button>
+                          </div>
+                        )}
+
+                      {msg.planResult.status === 'denied' && (
+                        <div className="inline-actions">
+                          <button
+                            type="button"
+                            className="chat-btn"
+                            onClick={() => {
+                              setActiveTab('actions');
+                              void loadAutomationOverview(false);
+                            }}
+                          >
+                            Open Automation Permissions
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {msg.actionResult && (
+                    <div className={`action-card action-card--${msg.actionResult.status}`}>
+                      <div className="action-card__header">
+                        <span className={`action-status action-status--${msg.actionResult.status}`}>
+                          {msg.actionResult.status === 'pending_confirmation'
+                            ? 'Confirm Action'
+                            : msg.actionResult.status}
+                        </span>
+                        <strong>{msg.actionResult.summary}</strong>
+                      </div>
+                      <div className="action-card__detail">{msg.actionResult.detail}</div>
+
+                      {msg.actionResult.status === 'pending_confirmation' &&
+                        msg.actionResult.pendingConfirmation && (
+                          <div className="inline-actions">
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--primary"
+                              onClick={() =>
+                                void handleConfirmPendingAction(
+                                  msg.actionResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Approve &amp; Run
+                            </button>
+                            <button
+                              type="button"
+                              className="chat-btn chat-btn--danger"
+                              onClick={() =>
+                                void handleCancelPendingAction(
+                                  msg.actionResult!.pendingConfirmation!.id,
+                                  msg.id,
+                                )
+                              }
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        )}
+
+                      {msg.actionResult.status === 'denied' && (
+                        <div className="inline-actions">
+                          <button
+                            type="button"
+                            className="chat-btn"
+                            onClick={() => {
+                              setActiveTab('actions');
+                              void loadAutomationOverview(false);
+                            }}
+                          >
+                            Open Automation Permissions
+                          </button>
+                        </div>
+                      )}
+
+                      {msg.actionResult.searchResults &&
+                        msg.actionResult.searchResults.length > 0 && (
+                          <div className="search-hit-list">
+                            {msg.actionResult.searchResults.slice(0, 10).map((hit) => (
+                              <button
+                                key={hit.path}
+                                type="button"
+                                className="search-hit-btn"
+                                onClick={() => void handleOpenSearchHit(hit, msg.id)}
+                                title={`Open ${hit.path}`}
+                              >
+                                <span>
+                                  {hit.isDirectory ? '📁' : '📄'} {hit.name}
+                                </span>
+                                <span className="search-hit-btn__path">{hit.path}</span>
+                              </button>
+                            ))}
+                          </div>
+                        )}
+                    </div>
+                  )}
                 </div>
               </article>
             ))}
@@ -889,26 +1467,41 @@ export const ChatApp: React.FC = () => {
             </div>
           )}
 
+          {localHandoffNotice && (
+            <div className="chat-banner chat-banner--warn">
+              {localHandoffNotice}
+            </div>
+          )}
+
           {chatError && (
             <div className="chat-inline-error">
               <div>{chatError}</div>
               {chatErrorFallbackLocal && (
-                <div className="inline-actions" style={{ marginTop: 6 }}>
-                  <button
-                    type="button"
-                    className="chat-btn chat-btn--primary"
-                    onClick={() => void handleSwitchProvider('local_embedded')}
-                  >
-                    Switch Back to Free Local AI
-                  </button>
-                  <button
-                    type="button"
-                    className="chat-btn"
-                    onClick={() => setActiveTab('providers')}
-                  >
-                    Configure Providers
-                  </button>
-                </div>
+                <>
+                  <div className="handoff-note">
+                    Your conversation history and memories are preserved. You can continue offline
+                    with Aira&apos;s local CPU model (note: smaller local models have lower reasoning
+                    depth than cloud models).
+                  </div>
+                  <div className="inline-actions" style={{ marginTop: 6 }}>
+                    <button
+                      type="button"
+                      className="chat-btn chat-btn--primary"
+                      onClick={() => void handleSwitchToLocalAndContinue()}
+                    >
+                      {lastFailedMessage
+                        ? 'Switch to Local AI & Continue'
+                        : 'Switch Back to Free Local AI'}
+                    </button>
+                    <button
+                      type="button"
+                      className="chat-btn"
+                      onClick={() => setActiveTab('providers')}
+                    >
+                      Configure Providers
+                    </button>
+                  </div>
+                </>
               )}
             </div>
           )}
@@ -954,7 +1547,36 @@ export const ChatApp: React.FC = () => {
         </section>
       )}
 
-      {/* TAB 2: MULTI-PROVIDER AI HUB (BYOK) */}
+      {/* TAB 2: SAFE WINDOWS DESKTOP AUTOMATION PERMISSIONS */}
+      {activeTab === 'actions' && (
+        <AutomationTab
+          overview={automationOverview}
+          onRefresh={loadAutomationOverview}
+          onUpdatePermissions={handleUpdateAutomationPermissions}
+          onExecuteAction={handleExecuteAutomationAction}
+          onConfirmPending={(id) => handleConfirmPendingAction(id)}
+          onCancelPending={(id) => handleCancelPendingAction(id)}
+          onStopAll={handleStopAllAutomation}
+          onClearLog={handleClearAutomationLog}
+          onPickCustomApp={handlePickCustomApp}
+          onRemoveCustomApp={handleRemoveCustomApp}
+          onPickApprovedDir={handlePickApprovedDir}
+          onRemoveApprovedDir={handleRemoveApprovedDir}
+        />
+      )}
+
+      {/* TAB 3: PHASE 6 SITUATIONAL AWARENESS & CONTEXT SETTINGS */}
+      {activeTab === 'context' && (
+        <ContextTab
+          overview={contextOverview}
+          onUpdateSettings={handleUpdateContextSettings}
+          onClearHistory={handleClearContextHistory}
+          onPollNow={handlePollContextNow}
+          onSavePreferenceToMemory={handleSaveContextPrefToMemory}
+        />
+      )}
+
+      {/* TAB 3: MULTI-PROVIDER AI HUB (BYOK) */}
       {activeTab === 'providers' && (
         <ProviderHubTab
           settings={settings}

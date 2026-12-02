@@ -10,6 +10,18 @@ import type {
   CredentialProviderId,
   CredentialStatusMap,
 } from './credentialStore';
+import type {
+  ActionPlanExecutionResult,
+  AutomationExecutionResult,
+  AutomationOverview,
+  AutomationPermissions,
+  AutomationPermissionsPatch,
+  AutomationToolRequest,
+} from './automation/types';
+import type {
+  ContextAwarenessSettingsPatch,
+  ContextOverview,
+} from './context/types';
 import type { HardwareProfile, ModelRecommendation } from './hardware';
 import type {
   ManagedModelInfo,
@@ -51,7 +63,7 @@ export interface ImportVrmResult {
 }
 
 export interface CompanionAiEvent {
-  type: 'thinking' | 'talking' | 'reply' | 'idle';
+  type: 'thinking' | 'talking' | 'reply' | 'idle' | 'presence' | 'proactive';
   bubbleText?: string;
   emotion?: string;
   companionState?: string;
@@ -152,6 +164,51 @@ export interface CompanionBridge {
     model?: string;
     base_url?: string;
   }) => Promise<BackendApiResult<unknown>>;
+
+  // Phase 5: Safe Windows Desktop Automation API
+  automationGetOverview: (refreshApps?: boolean) => Promise<AutomationOverview>;
+  automationUpdatePermissions: (patch: AutomationPermissionsPatch) => Promise<AutomationPermissions>;
+  automationExecute: (payload: {
+    request: AutomationToolRequest;
+    source?: 'chat' | 'ui';
+  }) => Promise<AutomationExecutionResult>;
+  automationExecutePlan: (payload: {
+    conversationId?: string | null;
+    intent: string;
+    steps: AutomationToolRequest[];
+  }) => Promise<ActionPlanExecutionResult>;
+  automationConfirmPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
+  automationCancelPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
+  automationConfirm: (pendingId: string) => Promise<AutomationExecutionResult>;
+  automationCancel: (pendingId: string) => Promise<{ cancelled: boolean }>;
+  automationStopAll: () => Promise<{ cancelledCount: number }>;
+  automationClearLog: () => Promise<{ cleared: boolean }>;
+  automationPickCustomApp: () => Promise<{
+    canceled: boolean;
+    overview?: AutomationOverview;
+    error?: string;
+  }>;
+  automationRemoveCustomApp: (appId: string) => Promise<AutomationOverview>;
+  automationPickApprovedDir: () => Promise<{
+    canceled: boolean;
+    overview?: AutomationOverview;
+    error?: string;
+  }>;
+  automationRemoveApprovedDir: (dirPath: string) => Promise<AutomationOverview>;
+
+  // Phase 6: Situational Awareness & Proactive Companion API
+  contextGetOverview: () => Promise<ContextOverview>;
+  contextUpdateSettings: (patch: ContextAwarenessSettingsPatch) => Promise<ContextOverview>;
+  contextClearHistory: () => Promise<ContextOverview>;
+  contextDismissProactive: () => Promise<ContextOverview>;
+  contextPollNow: () => Promise<ContextOverview>;
+  onContextOverview: (callback: (overview: ContextOverview) => void) => () => void;
 }
 
 const companionAPI: CompanionBridge = {
@@ -287,6 +344,46 @@ const companionAPI: CompanionBridge = {
   credentialsDeleteKey: (provider) => ipcRenderer.invoke('credentials:delete-key', provider),
   aiTestProvider: (payload) => ipcRenderer.invoke('ai:test-provider', payload),
   aiFetchProviderModels: (payload) => ipcRenderer.invoke('ai:fetch-provider-models', payload),
+
+  // Phase 5: Safe Windows Desktop Automation API
+  automationGetOverview: (refreshApps?: boolean) =>
+    ipcRenderer.invoke('automation:get-overview', Boolean(refreshApps)),
+  automationUpdatePermissions: (patch) =>
+    ipcRenderer.invoke('automation:update-permissions', patch),
+  automationExecute: (payload) => ipcRenderer.invoke('automation:execute', payload),
+  automationExecutePlan: (payload) => ipcRenderer.invoke('automation:execute-plan', payload),
+  automationConfirmPlanStep: (payload) =>
+    ipcRenderer.invoke('automation:confirm-plan-step', payload),
+  automationCancelPlanStep: (payload) =>
+    ipcRenderer.invoke('automation:cancel-plan-step', payload),
+  automationConfirm: (pendingId: string) =>
+    ipcRenderer.invoke('automation:confirm', String(pendingId)),
+  automationCancel: (pendingId: string) =>
+    ipcRenderer.invoke('automation:cancel', String(pendingId)),
+  automationStopAll: () => ipcRenderer.invoke('automation:stop-all'),
+  automationClearLog: () => ipcRenderer.invoke('automation:clear-log'),
+  automationPickCustomApp: () => ipcRenderer.invoke('automation:pick-custom-app'),
+  automationRemoveCustomApp: (appId: string) =>
+    ipcRenderer.invoke('automation:remove-custom-app', String(appId)),
+  automationPickApprovedDir: () => ipcRenderer.invoke('automation:pick-approved-dir'),
+  automationRemoveApprovedDir: (dirPath: string) =>
+    ipcRenderer.invoke('automation:remove-approved-dir', String(dirPath)),
+
+  // Phase 6: Situational Awareness & Proactive Companion API
+  contextGetOverview: () => ipcRenderer.invoke('context:get-overview'),
+  contextUpdateSettings: (patch) => ipcRenderer.invoke('context:update-settings', patch),
+  contextClearHistory: () => ipcRenderer.invoke('context:clear-history'),
+  contextDismissProactive: () => ipcRenderer.invoke('context:dismiss-proactive'),
+  contextPollNow: () => ipcRenderer.invoke('context:poll-now'),
+  onContextOverview: (callback: (overview: ContextOverview) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, overview: ContextOverview) => {
+      callback(overview);
+    };
+    ipcRenderer.on('context:overview', listener);
+    return () => {
+      ipcRenderer.removeListener('context:overview', listener);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld('companionAPI', companionAPI);

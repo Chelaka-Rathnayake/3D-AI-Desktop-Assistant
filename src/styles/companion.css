@@ -863,3 +863,48 @@ body,
   border-color: var(--violet);
   color: #f3e8ff;
 }
+
+/* --- Phase 6: Clear Opt-In Context Awareness Indicator --- */
+.awareness-pill {
+  position: absolute;
+  top: 4px;
+  right: 10px;
+  z-index: 12;
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(11, 16, 32, 0.82);
+  border: 1px solid rgba(52, 211, 153, 0.55);
+  color: #a7f3d0;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  cursor: pointer;
+  transition: opacity 150ms ease, border-color 150ms ease;
+}
+
+.awareness-pill:hover {
+  border-color: #f87171;
+  color: #fecaca;
+}
+
+.awareness-pill--dnd {
+  border-color: rgba(251, 191, 36, 0.6);
+  color: #fde68a;
+}
+
+.awareness-pill__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #34d399;
+  box-shadow: 0 0 6px rgba(52, 211, 153, 0.85);
+}
+
+.awareness-pill--dnd .awareness-pill__dot {
+  background: #fbbf24;
+  box-shadow: 0 0 6px rgba(251, 191, 36, 0.85);
+}

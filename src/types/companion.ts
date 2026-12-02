@@ -1,9 +1,17 @@
 import type {
+  ActionPlanExecutionResult,
   AiAppSettings,
+  AutomationExecutionResult,
+  AutomationOverview,
+  AutomationPermissions,
+  AutomationPermissionsPatch,
+  AutomationToolRequest,
   BackendApiResult,
   BackendHealth,
   ChatStreamEvent,
   CompanionAiEvent,
+  ContextAwarenessSettingsPatch,
+  ContextOverview,
   ConversationDetail,
   ConversationSummary,
   CredentialProviderId,
@@ -239,6 +247,51 @@ export interface CompanionBridge {
     model?: string;
     base_url?: string;
   }) => Promise<BackendApiResult<ProviderModelsResponse>>;
+
+  // Phase 5: Safe Windows Desktop Automation API
+  automationGetOverview: (refreshApps?: boolean) => Promise<AutomationOverview>;
+  automationUpdatePermissions: (patch: AutomationPermissionsPatch) => Promise<AutomationPermissions>;
+  automationExecute: (payload: {
+    request: AutomationToolRequest;
+    source?: 'chat' | 'ui';
+  }) => Promise<AutomationExecutionResult>;
+  automationExecutePlan: (payload: {
+    conversationId?: string | null;
+    intent: string;
+    steps: AutomationToolRequest[];
+  }) => Promise<ActionPlanExecutionResult>;
+  automationConfirmPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
+  automationCancelPlanStep: (payload: {
+    conversationId?: string | null;
+    pendingId: string;
+  }) => Promise<ActionPlanExecutionResult>;
+  automationConfirm: (pendingId: string) => Promise<AutomationExecutionResult>;
+  automationCancel: (pendingId: string) => Promise<{ cancelled: boolean }>;
+  automationStopAll: () => Promise<{ cancelledCount: number }>;
+  automationClearLog: () => Promise<{ cleared: boolean }>;
+  automationPickCustomApp: () => Promise<{
+    canceled: boolean;
+    overview?: AutomationOverview;
+    error?: string;
+  }>;
+  automationRemoveCustomApp: (appId: string) => Promise<AutomationOverview>;
+  automationPickApprovedDir: () => Promise<{
+    canceled: boolean;
+    overview?: AutomationOverview;
+    error?: string;
+  }>;
+  automationRemoveApprovedDir: (dirPath: string) => Promise<AutomationOverview>;
+
+  // Phase 6: Situational Awareness & Proactive Companion API (opt-in, separate from automation)
+  contextGetOverview: () => Promise<ContextOverview>;
+  contextUpdateSettings: (patch: ContextAwarenessSettingsPatch) => Promise<ContextOverview>;
+  contextClearHistory: () => Promise<ContextOverview>;
+  contextDismissProactive: () => Promise<ContextOverview>;
+  contextPollNow: () => Promise<ContextOverview>;
+  onContextOverview: (callback: (overview: ContextOverview) => void) => () => void;
 }
 
 declare global {

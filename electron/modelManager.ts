@@ -47,7 +47,7 @@ export function getDefaultRuntimeConfig(): RuntimeConfig {
   return {
     activeModelId: null,
     autoStartRuntime: true,
-    contextSize: 2048,
+    contextSize: 4096,
     threads: computeRecommendedThreads(os.cpus().length),
     setupCompleted: false,
     launchAtStartup: false,
@@ -149,7 +149,7 @@ export function loadRuntimeConfig(userDataDir: string): RuntimeConfig {
           ? parsed.autoStartRuntime
           : defaults.autoStartRuntime,
       contextSize: Number.isFinite(parsed.contextSize)
-        ? Math.min(4096, Math.max(1024, Math.round(Number(parsed.contextSize))))
+        ? Math.min(8192, Math.max(1024, Math.round(Number(parsed.contextSize))))
         : defaults.contextSize,
       threads: Number.isFinite(parsed.threads)
         ? Math.min(8, Math.max(1, Math.round(Number(parsed.threads))))
@@ -178,7 +178,7 @@ export function saveRuntimeConfig(
     ...patch,
     contextSize:
       patch.contextSize !== undefined
-        ? Math.min(4096, Math.max(1024, Math.round(patch.contextSize)))
+        ? Math.min(8192, Math.max(1024, Math.round(patch.contextSize)))
         : current.contextSize,
     threads:
       patch.threads !== undefined

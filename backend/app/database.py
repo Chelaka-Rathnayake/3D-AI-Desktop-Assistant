@@ -15,11 +15,14 @@ from .schemas import (
     AppSettingsPatch,
     ChatMessageModel,
     ConversationSummary,
+    ConversationWorkingState,
     EmotionalStateModel,
     EmotionName,
+    IntentType,
     MemoryCategory,
     MemoryRecord,
     PersonalityConfig,
+    ProviderKind,
     ProviderSettings,
 )
 
@@ -63,6 +66,7 @@ class AiraDatabase:
                     id TEXT PRIMARY KEY,
                     title TEXT NOT NULL,
                     summary TEXT NOT NULL DEFAULT '',
+                    working_state_json TEXT NOT NULL DEFAULT '{}',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
@@ -73,6 +77,9 @@ class AiraDatabase:
                     role TEXT NOT NULL CHECK(role IN ('user', 'assistant')),
                     content TEXT NOT NULL,
                     emotion TEXT,
+                    provider TEXT,
+                    model TEXT,
+                    intent TEXT,
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
                 );
@@ -104,6 +111,25 @@ class AiraDatabase:
                 );
                 """
             )
+
+            # Safe idempotent schema migrations for existing user SQLite databases
+            conv_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(conversations)").fetchall()
+            }
+            if "working_state_json" not in conv_cols:
+                conn.execute(
+                    "ALTER TABLE conversations ADD COLUMN working_state_json TEXT NOT NULL DEFAULT '{}'"
+                )
+
+            msg_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(messages)").fetchall()
+            }
+            if "provider" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN provider TEXT")
+            if "model" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN model TEXT")
+            if "intent" not in msg_cols:
+                conn.execute("ALTER TABLE messages ADD COLUMN intent TEXT")
 
             now = utc_now_iso()
             conn.execute(
@@ -307,9 +333,9 @@ class AiraDatabase:
         with self._connect() as conn:
             rows = conn.execute(
                 """
-                SELECT id, conversation_id, role, content, emotion, created_at
+                SELECT id, conversation_id, role, content, emotion, provider, model, intent, created_at
                 FROM (
-                    SELECT id, conversation_id, role, content, emotion, created_at
+                    SELECT id, conversation_id, role, content, emotion, provider, model, intent, created_at
                     FROM messages
                     WHERE conversation_id = ?
                     ORDER BY id DESC
@@ -327,10 +353,40 @@ class AiraDatabase:
                 role=r["role"],
                 content=r["content"],
                 emotion=r["emotion"],
+                provider=r["provider"],
+                model=r["model"],
+                intent=r["intent"],
                 created_at=r["created_at"],
             )
             for r in rows
         ]
+
+    def get_working_state(self, conversation_id: str) -> ConversationWorkingState:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT working_state_json FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+        if not row or not row["working_state_json"]:
+            return ConversationWorkingState()
+        try:
+            raw = json.loads(row["working_state_json"])
+            return ConversationWorkingState.model_validate(raw) if isinstance(raw, dict) else ConversationWorkingState()
+        except Exception:
+            return ConversationWorkingState()
+
+    def save_working_state(
+        self,
+        conversation_id: str,
+        state: ConversationWorkingState,
+    ) -> ConversationWorkingState:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE conversations SET working_state_json = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(state.model_dump()), now, conversation_id),
+            )
+        return state
 
     def add_message(
         self,
@@ -338,15 +394,47 @@ class AiraDatabase:
         role: str,
         content: str,
         emotion: EmotionName | None = None,
+        provider: ProviderKind | None = None,
+        model: str | None = None,
+        intent: IntentType | None = None,
     ) -> ChatMessageModel:
         now = utc_now_iso()
         with self._connect() as conn:
+            # Prevent duplicate consecutive identical user turns when retrying after a failed cloud quota error
+            if role == "user":
+                last_row = conn.execute(
+                    """
+                    SELECT id, conversation_id, role, content, emotion, provider, model, intent, created_at
+                    FROM messages
+                    WHERE conversation_id = ?
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (conversation_id,),
+                ).fetchone()
+                if (
+                    last_row
+                    and last_row["role"] == "user"
+                    and str(last_row["content"]).strip() == content.strip()
+                ):
+                    return ChatMessageModel(
+                        id=int(last_row["id"]),
+                        conversation_id=last_row["conversation_id"],
+                        role="user",
+                        content=last_row["content"],
+                        emotion=last_row["emotion"],
+                        provider=last_row["provider"],
+                        model=last_row["model"],
+                        intent=last_row["intent"],
+                        created_at=last_row["created_at"],
+                    )
+
             cur = conn.execute(
                 """
-                INSERT INTO messages (conversation_id, role, content, emotion, created_at)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO messages (conversation_id, role, content, emotion, provider, model, intent, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (conversation_id, role, content, emotion, now),
+                (conversation_id, role, content, emotion, provider, model, intent, now),
             )
             msg_id = int(cur.lastrowid or 0)
 
@@ -381,6 +469,9 @@ class AiraDatabase:
             role=role,  # type: ignore[arg-type]
             content=content,
             emotion=emotion,
+            provider=provider,
+            model=model,
+            intent=intent,
             created_at=now,
         )
 
@@ -404,7 +495,7 @@ class AiraDatabase:
                 return False
             conn.execute("DELETE FROM messages WHERE conversation_id = ?", (conversation_id,))
             conn.execute(
-                "UPDATE conversations SET summary = '', updated_at = ? WHERE id = ?",
+                "UPDATE conversations SET summary = '', working_state_json = '{}', updated_at = ? WHERE id = ?",
                 (now, conversation_id),
             )
             return True
@@ -502,6 +593,10 @@ class AiraDatabase:
 
         query_tokens = _tokenize(query)
         scored: list[tuple[float, MemoryRecord]] = []
+        identity_re = re.compile(
+            r"\b(?:my name is|call me|nickname|prefer to be called|i am called)\b",
+            re.IGNORECASE,
+        )
 
         total = len(all_memories)
         for idx, mem in enumerate(all_memories):
@@ -509,7 +604,8 @@ class AiraDatabase:
             overlap = len(query_tokens & mem_tokens)
             recency_bonus = (total - idx) / max(1, total) * 0.35
             category_bonus = 0.25 if mem.category in ("preference", "project") else 0.1
-            score = overlap * 2.0 + recency_bonus + category_bonus
+            identity_bonus = 3.0 if identity_re.search(mem.content) else 0.0
+            score = overlap * 2.0 + recency_bonus + category_bonus + identity_bonus
             scored.append((score, mem))
 
         scored.sort(key=lambda pair: pair[0], reverse=True)
